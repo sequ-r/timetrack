@@ -14,9 +14,10 @@
 //! will pick, whether the session environment actually supports it, and what
 //! to log when it does not.
 //!
-//! It mirrors gpui 0.3.0's `guess_compositor` exactly: a non-empty
+//! It mirrors gpui_platform_linux 0.3.0's `select_backend` exactly: a non-empty
 //! `WAYLAND_DISPLAY` selects Wayland, otherwise a non-empty `DISPLAY`
-//! selects X11, otherwise gpui runs headless and no window appears. The
+//! selects X11, otherwise gpui runs headless and no window appears
+//! (`GPUI_HEADLESS` also forces headless). The
 //! value of `WAYLAND_DISPLAY` is never interpreted here beyond
 //! non-emptiness — in particular it is never defaulted to `wayland-0`.
 
@@ -55,8 +56,8 @@ impl SessionInfo {
 
     /// The backend gpui will pick for this session.
     ///
-    /// Mirrors `gpui::platform::guess_compositor`: Wayland wins over X11 when
-    /// both are set, anything else is headless.
+    /// Mirrors `gpui_platform_linux`'s `select_backend`: Wayland wins over X11
+    /// when both are set, anything else is headless.
     pub fn backend(&self) -> &'static str {
         backend_of(self.wayland_display.is_some(), self.display.is_some())
     }
@@ -205,8 +206,8 @@ mod tests {
 
     #[test]
     fn wayland_wins_over_x11_and_neither_is_headless() {
-        // Mirrors gpui 0.3.0 `guess_compositor`: presence plus non-emptiness,
-        // Wayland first.
+        // Mirrors gpui_platform_linux 0.3.0 `select_backend`: presence plus
+        // non-emptiness, Wayland first.
         assert_eq!(backend_of(true, true), "Wayland");
         assert_eq!(backend_of(true, false), "Wayland");
         assert_eq!(backend_of(false, true), "X11");

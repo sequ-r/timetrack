@@ -13,34 +13,35 @@
 //! selector crate to construct one. See the workspace manifest for the
 //! version pairing.
 //!
-//! The bus connection deliberately lives on a dedicated thread with its own
-//! async-io runtime (see `app.rs`); nothing bus-related is driven from a gpui
-//! future, because gpui's executor threads have no tokio context and zbus'
-//! `spawn_blocking` panics there.
+//! The service bridge lives on a dedicated thread (`app/service/`)
+//! running synchronous `timetrack_proto::socket::Client` calls so gpui's
+//! executor never blocks on socket I/O and no tokio runtime is brought in.
 
 mod app;
 mod session;
 
 use app::TimetrackView;
 use gpui::{
-    App, AppContext, Bounds, TaskExt as _, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, px, size,
+    App, AppContext, AsyncApp, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowOptions, px, size,
 };
 
 fn main() {
     // Wayland session check first (see the `wayland` skill): which backend
     // gpui is about to pick and whether the environment supports it. Logging
-    // only — the backend choice itself stays inside gpui's `guess_compositor`
-    // (non-empty WAYLAND_DISPLAY wins, then DISPLAY, else headless).
+    // only — the backend choice itself stays inside gpui_platform_linux's
+    // `select_backend` (non-empty WAYLAND_DISPLAY wins, then DISPLAY, else
+    // headless; `GPUI_HEADLESS` also forces headless).
     session::log_startup();
     gpui_platform::application().run(|cx: &mut App| {
         // Tall enough for the 72px week total plus the quick-add row, the
         // per-project list and a few recent entries, without scrolling to
         // reach the buttons.
         let bounds = Bounds::centered(None, size(px(760.), px(720.)), cx);
-        // Opening is async in 0.3.0; dropping the task would cancel the
-        // request, so detach it and log any failure instead.
-        cx.open_window(
+        // Opening is async in 0.3.0; await the task explicitly instead of
+        // `detach_and_log_err`, which logs via `log::error!` (a no-op because
+        // this binary installs no `log` backend).
+        let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // No system title bar: the minimize, maximize and close
@@ -62,7 +63,13 @@ fn main() {
                 window.set_window_title("TimeTrack");
                 cx.new(TimetrackView::new)
             },
-        )
-        .detach_and_log_err(cx);
+        );
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            if let Err(err) = open_task.await {
+                eprintln!("timetrack-gui: failed to open window: {err:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }

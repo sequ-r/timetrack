@@ -92,13 +92,13 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     return timetrack_tray::backend_macos::run();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    return async_io::block_on(run());
+    return run();
 }
 
 /// Stub for targets without a backend yet: the neutral core compiles,
 /// but there is no tray to run yet.
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-async fn run() -> anyhow::Result<()> {
+fn run() -> anyhow::Result<()> {
     eprintln!("timetrack-tray: no tray backend on this OS yet");
     Ok(())
 }
@@ -138,11 +138,11 @@ async fn claim_single_instance() -> anyhow::Result<Option<zbus::Connection>> {
 }
 
 #[cfg(target_os = "linux")]
-async fn run() -> anyhow::Result<()> {
+fn run() -> anyhow::Result<()> {
     // One tray per session, claimed before the item registers so a
     // duplicate launch never even flashes a second icon. Held in
     // `_instance` until `run` returns (Quit), which releases the name.
-    let Some(_instance) = claim_single_instance().await? else {
+    let Some(_instance) = async_io::block_on(claim_single_instance())? else {
         return Ok(());
     };
     // `assume_sni_available` keeps the item alive when no watcher or host
@@ -161,14 +161,15 @@ async fn run() -> anyhow::Result<()> {
     // live client here and the menu workers reuse it, so a click never
     // opens a second connection.
     let client_slot: SharedClient = Arc::new(Mutex::new(None));
-    let handle = TimetrackTray::new(
-        last_quick_add.clone(),
-        shutdown.clone(),
-        client_slot.clone(),
+    let handle = async_io::block_on(
+        TimetrackTray::new(
+            last_quick_add.clone(),
+            shutdown.clone(),
+            client_slot.clone(),
+        )
+        .assume_sni_available(true)
+        .spawn(),
     )
-    .assume_sni_available(true)
-    .spawn()
-    .await
     .map_err(|e| anyhow::anyhow!("could not register tray item: {e}"))?;
     println!("timetrack-tray: registered {TRAY_NAME}");
 
@@ -205,7 +206,7 @@ async fn run() -> anyhow::Result<()> {
         // workers reuse it instead of opening one of their own (#50).
         let client = match shared_client(&client_slot) {
             Some(c) => c,
-            None => match Client::connect().await {
+            None => match Client::connect() {
                 Ok(c) => {
                     set_shared_client(&client_slot, Some(c.clone()));
                     c
@@ -222,21 +223,21 @@ async fn run() -> anyhow::Result<()> {
                     // the start hint until a connection succeeds.
                     if last_unwell != Some(Unwell::Down) {
                         last_unwell = Some(Unwell::Down);
-                        handle
-                            .update(|tray| tray.set_unwell(Some(Unwell::Down)))
-                            .await;
+                        async_io::block_on(
+                            handle.update(|tray| tray.set_unwell(Some(Unwell::Down))),
+                        );
                     }
-                    async_io::Timer::after(POLL).await;
+                    std::thread::sleep(POLL);
                     continue;
                 }
             },
         };
 
-        if changed.is_none() {
-            changed = client.changed_stream().await.ok();
+        let version = client.verify_version();
+        if version.is_ok() && changed.is_none() {
+            changed = client.changed_stream().ok();
         }
-
-        let result = client.snapshot().await;
+        let result = version.and_then(|()| client.snapshot());
         let state = conn_state(&result);
         if last_state != Some(state) {
             last_state = Some(state);
@@ -263,7 +264,7 @@ async fn run() -> anyhow::Result<()> {
         let unwell = unwell_of(&result);
         if unwell != last_unwell {
             last_unwell = unwell.clone();
-            handle.update(|tray| tray.set_unwell(unwell.clone())).await;
+            async_io::block_on(handle.update(|tray| tray.set_unwell(unwell.clone())));
         }
 
         match result {
@@ -283,12 +284,10 @@ async fn run() -> anyhow::Result<()> {
                     last_menu = menu.clone();
                     last_undo = undo;
                     last_summary = summary.clone();
-                    handle
-                        .update(|tray| {
-                            tray.set_menu(menu);
-                            tray.set_summary(summary);
-                        })
-                        .await;
+                    async_io::block_on(handle.update(|tray| {
+                        tray.set_menu(menu);
+                        tray.set_summary(summary);
+                    }));
                 }
             }
             Err(ClientError::NoService) | Err(ClientError::Transport(_)) => {
@@ -317,7 +316,7 @@ async fn run() -> anyhow::Result<()> {
             }
             let slice = Duration::from_millis(100);
             match changed.as_mut() {
-                Some(stream) => match stream.wait_timeout(slice).await {
+                Some(stream) => match stream.wait_timeout(slice) {
                     ChangedWait::Changed => break,
                     // The connection ended: refresh now, which sorts the
                     // failure out on the normal snapshot path.
@@ -328,7 +327,7 @@ async fn run() -> anyhow::Result<()> {
                     ChangedWait::TimedOut => {}
                 },
                 None => {
-                    async_io::Timer::after(slice).await;
+                    std::thread::sleep(slice);
                 }
             }
         }

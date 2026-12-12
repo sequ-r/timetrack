@@ -39,6 +39,7 @@
 //! construction a mutation that was never acknowledged.
 
 use crate::model::{Entry, Project, STORE_VERSION, Store};
+#[cfg(any(test, feature = "test-support"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -115,6 +116,7 @@ pub type StorageResult<T> = std::result::Result<T, StorageError>;
 /// Big enough that ordinary days (a few hundred bytes of journal each)
 /// never trigger a whole-store rewrite, small enough that startup replay
 /// stays a few hundred records beside the checkpoint read.
+#[cfg(any(test, feature = "test-support"))]
 pub const JOURNAL_CHECKPOINT_BYTES: u64 = 256 * 1024;
 
 /// One mutation's diff: the entries and projects it created or changed,
@@ -350,6 +352,7 @@ impl JsonStore {
     /// one JSON line, so the cost tracks the change, not the history. An
     /// empty diff writes nothing. The directory is synced when the file
     /// is first created so the new name itself survives a crash.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append(&self, record: &Journal) -> StorageResult<()> {
         if record.is_empty() {
             return Ok(());
@@ -396,6 +399,7 @@ impl JsonStore {
     }
 
     /// How big the journal has grown since the last checkpoint, in bytes.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn journal_len(&self) -> u64 {
         std::fs::metadata(self.journal_path()).map_or(0, |m| m.len())
     }
@@ -407,6 +411,7 @@ impl JsonStore {
     /// this runs at seed time and whenever the journal has grown past
     /// [`JOURNAL_CHECKPOINT_BYTES`]. On success the journal is truncated:
     /// everything it held is in the checkpoint just renamed into place.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn save(&self, store: &Store) -> StorageResult<()> {
         let shown = self.path.display().to_string();
         let write = |source: std::io::Error| StorageError::Write {

@@ -49,21 +49,23 @@ use gpui::{
 };
 
 use super::TimetrackView;
-use super::dialogs::entry::EntryDialog;
-use super::dialogs::project::ProjectPrompt;
-use super::dialogs::source::SourceDialog;
-use super::dialogs::split::SplitPrompt;
-use super::dialogs::sync::SyncDialog;
+use super::dialogs::ActiveModal;
 use super::export::picker::{ExportPicker, ExportRange, RangeEnd};
 use super::textline::{self, Caret, ImeEdit};
 
-/// The dialog that owns the focused textline field, if one does.
+/// Grouped IME state owned by `TimetrackView`.
+#[derive(Debug, Default)]
+pub(crate) struct ImeState {
+    /// Whether the last paint registered the text-input handler (#126).
+    /// While set, the platform delivers field text through the handler —
+    /// plain typing included — so the key handlers stand down from
+    /// inserting it themselves.
+    pub(crate) live: bool,
+}
+
+/// The dialog or export field that owns the focused textline field, if one does.
 enum ImeTarget<'a> {
-    Entry(&'a mut EntryDialog),
-    Project(&'a mut ProjectPrompt),
-    Split(&'a mut SplitPrompt),
-    Source(&'a mut SourceDialog),
-    Sync(&'a mut SyncDialog),
+    Modal(&'a mut ActiveModal),
     Anchor(&'a mut ExportPicker),
     Range(&'a mut ExportRange),
 }
@@ -74,11 +76,7 @@ impl ImeTarget<'_> {
     /// source dialog's cycling rows.
     fn text_caret(&self) -> Option<(&str, &Caret)> {
         match self {
-            ImeTarget::Entry(dlg) => dlg.focused_text(),
-            ImeTarget::Project(prompt) => Some((&prompt.name, &prompt.caret)),
-            ImeTarget::Split(prompt) => Some((&prompt.at, &prompt.caret)),
-            ImeTarget::Source(dlg) => dlg.focused_text(),
-            ImeTarget::Sync(dlg) => dlg.focused_text(),
+            ImeTarget::Modal(modal) => modal.focused_text(),
             ImeTarget::Anchor(picker) => Some((&picker.anchor_text, &picker.caret)),
             ImeTarget::Range(range) => match range.editing {
                 Some(RangeEnd::From) => Some((&range.from_text, &range.from_caret)),
@@ -92,17 +90,7 @@ impl ImeTarget<'_> {
     /// [`text_caret`](ImeTarget::text_caret) is `None`.
     fn apply(self, edit: ImeEdit) -> bool {
         match self {
-            ImeTarget::Entry(dlg) => dlg.ime_edit(edit),
-            ImeTarget::Project(prompt) => {
-                prompt.ime_edit(edit);
-                true
-            }
-            ImeTarget::Split(prompt) => {
-                prompt.ime_edit(edit);
-                true
-            }
-            ImeTarget::Source(dlg) => dlg.ime_edit(edit),
-            ImeTarget::Sync(dlg) => dlg.ime_edit(edit),
+            ImeTarget::Modal(modal) => modal.apply_ime(edit),
             ImeTarget::Anchor(picker) => picker.ime_edit(edit),
             ImeTarget::Range(range) => range.ime_edit(edit),
         }
@@ -111,31 +99,20 @@ impl ImeTarget<'_> {
 
 impl TimetrackView {
     /// The dialog owning the focused textline field. Mirrors the
-    /// routing priority of `focused_text_mut`: the entry dialog, then
-    /// the project, split and source prompts, then the sync dialog,
-    /// then the export anchor, then the open range day.
+    /// routing priority of `focused_text_mut`: the form modals with
+    /// textlines first, then the export anchor, then the open range day.
     fn ime_target(&mut self) -> Option<ImeTarget<'_>> {
-        if let Some(dlg) = self.dialog.as_mut() {
-            return Some(ImeTarget::Entry(dlg));
+        if let Some(modal) = self.modal.as_mut()
+            && modal_uses_ime(modal)
+        {
+            return Some(ImeTarget::Modal(modal));
         }
-        if let Some(prompt) = self.project_prompt.as_mut() {
-            return Some(ImeTarget::Project(prompt));
-        }
-        if let Some(prompt) = self.split_prompt.as_mut() {
-            return Some(ImeTarget::Split(prompt));
-        }
-        if let Some(dlg) = self.source_dialog.as_mut() {
-            return Some(ImeTarget::Source(dlg));
-        }
-        if let Some(dlg) = self.sync_dialog.as_mut() {
-            return Some(ImeTarget::Sync(dlg));
-        }
-        if self.export_picker.editing {
-            return Some(ImeTarget::Anchor(&mut self.export_picker));
+        if self.export.picker.editing {
+            return Some(ImeTarget::Anchor(&mut self.export.picker));
         }
         // The range's open day field, if either (#133).
-        if self.export_picker.range.editing.is_some() {
-            return Some(ImeTarget::Range(&mut self.export_picker.range));
+        if self.export.picker.range.editing.is_some() {
+            return Some(ImeTarget::Range(&mut self.export.picker.range));
         }
         None
     }
@@ -144,32 +121,22 @@ impl TimetrackView {
     /// mirror of [`ime_target`](TimetrackView::ime_target) for the one
     /// protocol method that takes `&self` — and the paint gate below.
     fn ime_focused_ref(&self) -> Option<(&str, &Caret)> {
-        if let Some(dlg) = self.dialog.as_ref() {
-            return dlg.focused_text();
+        if let Some(modal) = self.modal.as_ref()
+            && modal_uses_ime(modal)
+        {
+            return modal.focused_text();
         }
-        if let Some(prompt) = self.project_prompt.as_ref() {
-            return Some((&prompt.name, &prompt.caret));
+        if self.export.picker.editing {
+            return Some((&self.export.picker.anchor_text, &self.export.picker.caret));
         }
-        if let Some(prompt) = self.split_prompt.as_ref() {
-            return Some((&prompt.at, &prompt.caret));
-        }
-        if let Some(dlg) = self.source_dialog.as_ref() {
-            return dlg.focused_text();
-        }
-        if let Some(dlg) = self.sync_dialog.as_ref() {
-            return dlg.focused_text();
-        }
-        if self.export_picker.editing {
-            return Some((&self.export_picker.anchor_text, &self.export_picker.caret));
-        }
-        match self.export_picker.range.editing {
+        match self.export.picker.range.editing {
             Some(RangeEnd::From) => Some((
-                &self.export_picker.range.from_text,
-                &self.export_picker.range.from_caret,
+                &self.export.picker.range.from_text,
+                &self.export.picker.range.from_caret,
             )),
             Some(RangeEnd::To) => Some((
-                &self.export_picker.range.to_text,
-                &self.export_picker.range.to_caret,
+                &self.export.picker.range.to_text,
+                &self.export.picker.range.to_caret,
             )),
             None => None,
         }
@@ -190,7 +157,7 @@ impl TimetrackView {
         range_utf16: &Range<usize>,
     ) -> Option<Bounds<Pixels>> {
         let field = self.mouse_focused_field()?;
-        let bounds = *self.field_bounds.get(&field)?;
+        let bounds = *self.mouse.field_bounds.get(&field)?;
         let (text, caret) = self.mouse_live_text(field)?;
         let displayed = textline::render_with_caret(text, caret);
         let bytes = textline::range_from_utf16(text, range_utf16);
@@ -395,7 +362,7 @@ impl Element for ImeRoot {
         // handlers' `ime_live` check can never double-insert or drop.
         let live = self.view.update(cx, |view, _| {
             let active = view.ime_active();
-            view.ime_live = active;
+            view.ime.live = active;
             active
         });
         if live {
@@ -407,4 +374,15 @@ impl Element for ImeRoot {
         }
         self.child.paint(window, cx);
     }
+}
+
+fn modal_uses_ime(modal: &ActiveModal) -> bool {
+    matches!(
+        modal,
+        ActiveModal::Entry(_)
+            | ActiveModal::Project(_)
+            | ActiveModal::Split(_)
+            | ActiveModal::Source(_)
+            | ActiveModal::Sync(_)
+    )
 }

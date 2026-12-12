@@ -53,16 +53,16 @@ fn workspace_bin(name: &str) -> std::path::PathBuf {
 /// Wait until the real service answers snapshots on the private bus.
 /// `Client::connect` is anonymous and succeeds with no service around; the
 /// first method call is what proves the name is owned.
-async fn wait_for_service(client: &Client, timeout: Duration) -> timetrack_proto::Snapshot {
+fn wait_for_service(client: &Client, timeout: Duration) -> timetrack_proto::Snapshot {
     let deadline = Instant::now() + timeout;
     loop {
-        match client.snapshot().await {
+        match client.snapshot() {
             Ok(snap) => return snap,
             Err(e) => {
                 if Instant::now() > deadline {
                     panic!("real service never answered snapshots: {e}");
                 }
-                async_io::Timer::after(Duration::from_millis(200)).await;
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
@@ -70,10 +70,10 @@ async fn wait_for_service(client: &Client, timeout: Duration) -> timetrack_proto
 
 /// Wait until some entry with the wanted duration lands on the wanted
 /// project.
-async fn wait_for_entry(client: &Client, project_id: &str, duration_ms: i64, timeout: Duration) {
+fn wait_for_entry(client: &Client, project_id: &str, duration_ms: i64, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        let snap = client.snapshot().await.expect("snapshot must succeed");
+        let snap = client.snapshot().expect("snapshot must succeed");
         if snap
             .entries
             .iter()
@@ -88,7 +88,7 @@ async fn wait_for_entry(client: &Client, project_id: &str, duration_ms: i64, tim
                 snap.entries,
             );
         }
-        async_io::Timer::after(Duration::from_millis(200)).await;
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -128,13 +128,11 @@ fn tray_round_trips_against_the_real_service() {
         // socket, with the bus carrying only the tray menu. Connecting
         // is just naming the socket now; wait_for_service below proves
         // the bind by snapshot.
-        let client = Client::connect()
-            .await
-            .expect("must connect toward the private socket");
+        let client = Client::connect().expect("must connect toward the private socket");
         // The seed, through the real wire: one unarchived General, no time.
         // Its id is a minted UUID (#148), so everything below names it
         // through this discovered id, never a hardcoded one.
-        let snap = wait_for_service(&client, Duration::from_secs(15)).await;
+        let snap = wait_for_service(&client, Duration::from_secs(15));
         assert_eq!(snap.projects.len(), 1);
         assert_eq!(snap.projects[0].name, "General");
         assert!(!snap.projects[0].archived);
@@ -167,8 +165,8 @@ fn tray_round_trips_against_the_real_service() {
         // with the week aggregate carrying it.
         let fifteen = 15 * 60_000;
         common::click_when_ready(&menu, "+15m", false, Duration::from_secs(20)).await;
-        wait_for_entry(&client, &seed_id, fifteen, Duration::from_secs(15)).await;
-        let snap = client.snapshot().await.expect("snapshot must succeed");
+        wait_for_entry(&client, &seed_id, fifteen, Duration::from_secs(15));
+        let snap = client.snapshot().expect("snapshot must succeed");
         let entry = snap
             .entries
             .iter()
@@ -189,7 +187,7 @@ fn tray_round_trips_against_the_real_service() {
         common::click_when_ready(&menu, "Undo quick-add", true, Duration::from_secs(20)).await;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let snap = client.snapshot().await.expect("snapshot must succeed");
+            let snap = client.snapshot().expect("snapshot must succeed");
             if snap.entries.iter().all(|e| e.id != undone_id) {
                 assert_eq!(snap.week.per_project.get(&seed_id).copied().unwrap_or(0), 0);
                 break;
@@ -205,7 +203,7 @@ fn tray_round_trips_against_the_real_service() {
         // confirm row stating duration and project.
         let thirty = 30 * 60_000;
         common::click_when_ready(&menu, "+30m", false, Duration::from_secs(20)).await;
-        wait_for_entry(&client, &seed_id, thirty, Duration::from_secs(15)).await;
+        wait_for_entry(&client, &seed_id, thirty, Duration::from_secs(15));
         common::wait_for_row(&menu, "This week: 30m", false, Duration::from_secs(20)).await;
         common::click_when_ready(
             &menu,
@@ -216,7 +214,7 @@ fn tray_round_trips_against_the_real_service() {
         .await;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let snap = client.snapshot().await.expect("snapshot must succeed");
+            let snap = client.snapshot().expect("snapshot must succeed");
             if snap.entries.iter().all(|e| e.duration_ms() != thirty) {
                 assert_eq!(snap.week.per_project.get(&seed_id).copied().unwrap_or(0), 0);
                 break;
@@ -231,23 +229,19 @@ fn tray_round_trips_against_the_real_service() {
         // learns about it from the `Changed` signal instead of its next
         // poll. Subscribe first, mutate from this same client, and the
         // announcement must arrive well inside any fallback cadence.
-        let mut changed = client
-            .changed_stream()
-            .await
-            .expect("must subscribe to Changed");
+        let mut changed = client.changed_stream().expect("must subscribe to Changed");
         // Nothing announces before a mutation: subscribing alone (and
         // the bus's owner bookkeeping behind it) is not a change.
         assert_eq!(
-            changed.wait_timeout(Duration::from_millis(300)).await,
+            changed.wait_timeout(Duration::from_millis(300)),
             timetrack_proto::ChangedWait::TimedOut,
             "no announcement without a mutation"
         );
         client
             .quick_add(&seed_id, 5 * 60_000)
-            .await
             .expect("quick add must succeed");
         assert_eq!(
-            changed.wait_timeout(Duration::from_secs(5)).await,
+            changed.wait_timeout(Duration::from_secs(5)),
             timetrack_proto::ChangedWait::Changed,
             "the persisted quick-add must be announced"
         );

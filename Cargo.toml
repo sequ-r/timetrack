@@ -58,11 +58,6 @@ ureq = "3"
 # to a crate's manifest, which is the point.
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
 async-io = "2"
-# The `StreamExt`/`race` helpers for zbus signal streams (#103). Already in
-# the tree as zbus' own dependency; naming it as ours is what lets
-# `timetrack-proto` drive a `SignalStream` without client crates each
-# having to learn a futures crate.
-futures-lite = "2"
 anyhow = "1"
 # UUIDv4 identities for entries and projects (ADR 0018). Only the
 # service-owned boundary crates (service, store) mint them; the core

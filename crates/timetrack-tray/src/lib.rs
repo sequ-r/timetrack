@@ -9,16 +9,18 @@
 //!
 //! The neutral modules (`menu`, `state`, `ipc`, `actions`, `platform`)
 //! compile on every target: pure presentation, the menu model, the shared
-//! service connection, and the action dispatch the backends invoke. The
-//! Linux StatusNotifier backend lives behind `backend_linux`
+//! service connection, and the action dispatch the backends invoke.
+//! `tray_icon_common` holds the shared `tray-icon` / `muda` presentation
+//! and menu mapping used by both Windows and macOS. The Linux
+//! StatusNotifier backend lives behind `backend_linux`
 //! (`cfg(target_os = "linux")`); the Windows notification-area backend
 //! lives behind `backend_windows` (#155), whose pure mapping compiles
 //! everywhere for headless tests while only its runner is `cfg(windows)`.
 //! The macOS menu-bar backend lives behind `backend_macos` (#156) on the
-//! same pattern: shared tray-icon mapping plus its own `cfg(macos)`
-//! runner. The binary in `main.rs` is thin: single-instance claim plus
-//! the poll loop on Linux, the native runner on Windows and macOS, a
-//! stub elsewhere.
+//! same pattern: shared `tray_icon_common` mapping plus its own
+//! `cfg(macos)` runner. The binary in `main.rs` is thin: single-instance
+//! claim plus the poll loop on Linux, the native runner on Windows and
+//! macOS, a stub elsewhere.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -27,6 +29,7 @@ pub mod ipc;
 pub mod menu;
 pub mod platform;
 pub mod state;
+pub mod tray_icon_common;
 
 #[cfg(target_os = "linux")]
 pub mod backend_linux;

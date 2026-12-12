@@ -33,6 +33,34 @@ pub(super) enum UpdateKey {
     Install { url: String, version: String },
 }
 
+/// Where updates come from for this build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum UpdateChannel {
+    #[default]
+    HostBuild,
+    AppImage,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    ExternalRelease,
+}
+
+impl UpdateChannel {
+    /// Detect the active update channel for the running binary.
+    pub(super) fn detect() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if timetrack_update::app_image_path().is_some() {
+                Self::AppImage
+            } else {
+                Self::HostBuild
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::ExternalRelease
+        }
+    }
+}
+
 /// The update half of the view state.
 #[derive(Debug, Clone, Default)]
 pub(super) struct UpdateState {
@@ -46,9 +74,8 @@ pub(super) struct UpdateState {
     pub(super) installed: Option<String>,
     /// The check ran and found nothing newer.
     pub(super) checked: bool,
-    /// Whether this process is an AppImage at all. A host `cargo build`
-    /// has no release to update to, so `U` says so instead of checking.
-    pub(super) applies: bool,
+    /// Where updates come from for this build.
+    pub(super) channel: UpdateChannel,
     /// Whether the automatic check is opted out (`TIMETRACK_NO_UPDATE`).
     /// `U` reports this rather than pretending a check is still running.
     pub(super) disabled: bool,
@@ -78,10 +105,16 @@ impl UpdateState {
                 version: found.version,
             };
         }
-        if !self.applies {
-            return UpdateKey::Note(
-                "updates apply to the AppImage; this is a host build".to_string(),
-            );
+        match self.channel {
+            UpdateChannel::HostBuild => {
+                return UpdateKey::Note(
+                    "updates apply to the AppImage; this is a host build".to_string(),
+                );
+            }
+            UpdateChannel::ExternalRelease => {
+                return UpdateKey::Note("check the GitHub Releases page for updates".to_string());
+            }
+            UpdateChannel::AppImage => {}
         }
         if self.disabled {
             return UpdateKey::Note(
@@ -114,7 +147,7 @@ mod tests {
                 version: "0.2.0".into(),
                 url: "https://example.com/TimeTrack-x86_64.AppImage".into(),
             }),
-            applies: true,
+            channel: UpdateChannel::AppImage,
             checked: true,
             ..Default::default()
         }
@@ -160,7 +193,7 @@ mod tests {
     fn after_install_u_reminds_to_relaunch() {
         let mut state = UpdateState {
             installed: Some("0.2.0".into()),
-            applies: true,
+            channel: UpdateChannel::AppImage,
             ..Default::default()
         };
         assert!(matches!(state.on_u(), UpdateKey::Note(_)));
@@ -177,9 +210,21 @@ mod tests {
     }
 
     #[test]
+    fn an_external_release_directs_to_github_releases() {
+        let mut state = UpdateState {
+            channel: UpdateChannel::ExternalRelease,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.on_u(),
+            UpdateKey::Note("check the GitHub Releases page for updates".into())
+        );
+    }
+
+    #[test]
     fn a_current_appimage_says_so_once_checked() {
         let mut state = UpdateState {
-            applies: true,
+            channel: UpdateChannel::AppImage,
             checked: true,
             ..Default::default()
         };
@@ -189,7 +234,7 @@ mod tests {
     #[test]
     fn an_opted_out_appimage_says_so() {
         let mut state = UpdateState {
-            applies: true,
+            channel: UpdateChannel::AppImage,
             disabled: true,
             ..Default::default()
         };
@@ -202,7 +247,7 @@ mod tests {
     #[test]
     fn before_the_check_finishes_u_waits() {
         let mut state = UpdateState {
-            applies: true,
+            channel: UpdateChannel::AppImage,
             ..Default::default()
         };
         assert_eq!(

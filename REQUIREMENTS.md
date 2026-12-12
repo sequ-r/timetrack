@@ -538,7 +538,7 @@ specification and the implementation do not quietly diverge.
 
 | Requirement | Where | Verified by |
 |---|---|---|
-| §3 Model, `ended_at: i64` | `core/src/model.rs` | 172 core tests |
+| §3 Model, `ended_at: i64` | `core/src/model.rs` | 201 core tests |
 | §4 Sum of durations, overlap counted twice | `core/src/aggregate.rs` | unit tests + e2e totals |
 | §4 >24h/day warning, never a rejection | `core/src/rules.rs::days_exceeding_24h` | e2e |
 | §5 Methods 1–4 | core, service, CLI | e2e exercises all four |
@@ -552,7 +552,7 @@ specification and the implementation do not quietly diverge.
 | §8 Split/merge confirmation stating the shrink | shared `merge_shrink_ms`/`format_merge_delta` in `rules.rs`; GUI confirm banner, CLI prompt/`--yes` | core/GUI/CLI tests + e2e (touching + overlap merges, 5 refusal guards) |
 | §8 Merge takes the union, may shrink the total | `rules.rs::merge_entries` | tests assert both cases |
 | §9 ISO weeks, months, per-project | `core/src/aggregate.rs` | boundary tests |
-| §9 Aggregation applied by the service | `service/src/interface.rs` | e2e |
+| §9 Aggregation applied by the service | `service/src/interface/` | e2e |
 | §6 Quick-add from the GUI — by click and by keystroke | `gui/src/app.rs` | `gui-smoke.sh`, XTest click and key |
 | §11 Three tabs | `gui/src/app.rs` | `gui-smoke.sh` (screenshot) |
 | §11 Tabs switch by keyboard (`Tab`/`Shift+Tab`) | `gui/src/app.rs::cycle_tab` | GUI tests + gui-smoke (away-change, 3-press return) |
@@ -567,13 +567,17 @@ specification and the implementation do not quietly diverge.
 | §9 Named-zone DST bucketing per instant | `core/src/tz.rs` (`Tz`, tz-database via `chrono-tz`), service `Tz::try_from_env` (strict, refreshed live; ADR 0009), snapshot `tz` + per-instant `local_offset_ms`, CLI/GUI strict `Tz::from_snapshot` | core DST tests (Rome winter/summer, both transition days' wall clocks, week-split), service client/service agreement test across both transitions, live `TZ=Europe/Rome` snapshot check |
 | §11 Project rename and recolour | `core::update_project`, service `UpdateProject`, CLI `rename`/`recolour`, GUI naming prompt (`n` new / `r` rename) + colour dot | core/service/CLI/GUI tests + e2e (rename, recolour, 5 guards, snapshot asserts) + gui-smoke (prompt paint, keyboard create/rename) |
 | §13 Core free of GUI/IPC/async/clock | `core/` | by construction |
-| §18 CLI-only terminal client: TUI removed, bare `timetrack` is `status` (week total first), `status`/`list --json` | `cli/src/main.rs` (ADR 0016) | CLI unit tests (default command, `tui` refused, JSON shapes) + e2e CLI-only section |
-| §17 SQLite store behind the existing wire: `timetrack-store` (schema v1, WAL, tombstones/device metadata), one-transaction mutation diffs, JSON checkpoint+journal auto-imported once and left byte-identical, ids preserved | `store/src/lib.rs`, `service/src/interface.rs` (ADR 0014) | store unit tests (round-trip, tombstones, import-once, corrupt/too-new refusals), service tests (restart, write-lock rollback, legacy import), e2e store section |
-| §16 Local-socket IPC dual-served with D-Bus: length-prefixed frames, one request per connection, `Changed` subscription, socket ownership = single instance, client auto-spawn (sibling binary, override-guarded), socket-only serving with no bus | `proto/src/socket.rs`, `service/src/socket.rs` (ADR 0013) | proto socket tests (frames, caps, paths, round-trip), service socket tests (round-trip, typed refusals, stale/owned socket), tray real-service rig over socket, e2e bus-less status section, scratch-home auto-spawn check |
-| §16 platform data dirs (Linux XDG unchanged, macOS Application Support, Windows LOCALAPPDATA) + native Windows/macOS CI job for the portable stack | `service/src/platform.rs`, `.github/workflows/ci.yml` (`cross`) | pure per-OS unit tests on Linux; local `cargo check` of core/proto/CLI for `x86_64-pc-windows-gnu` and `x86_64-apple-darwin` (store needs a native C toolchain, so it is proved by the CI job, not locally) |
-| §19-adjacent client slices: `list --search` (#131, snapshot-local, totals unfiltered) and `import` of our own CSV (#132, match-by-name projects, whole-second dedupe, `--dry-run`, notes restored over the socket) | `core/src/export.rs::parse_export_csv`, `cli/src/main.rs` | core round-trip/refusal tests, CLI filter/plan tests, e2e search-import section (own-export no-op, foreign row, re-import skip) |
-| §19 `.ics` external sources, CLI surface: core parser (VEVENT/VTODO, TZID/floating/UTC, folding, durations; all-day/no-UID skipped, RRULE first occurrence only), store schema v2 (sources + suggestions), service fetch (file + capped HTTPS, read-only), socket wire, `source-add`/`sources`/`refresh`/`suggestions`/`confirm`/`dismiss`; confirm creates an `External` entry | `core/src/ics.rs`, `store/src/lib.rs`, `service/src/interface.rs`, `cli/src/main.rs` | core parser tests, store dedupe/decide tests, service-seam socket round-trip (refresh/confirm/dismiss/set-note), e2e .ics section |
-| §16 recurrence expansion (windowed RRULE: FREQ/INTERVAL/COUNT/UNTIL/BYDAY/BYMONTHDAY/BYMONTH/EXDATE, wall-clock across DST, refresh window −31d…+93d), CalDAV read-only collections (PROPFIND+GET, Basic auth from userinfo + `TIMETRACK_CALDAV_PASSWORD`, passwords refused in locators), GUI suggestions section on Home, custom date-range export (#133, started-at-wins) | `core/src/ics.rs`, `service/src/caldav.rs`, `gui/src/app/render/home.rs`, `core/src/export.rs` | core recurrence/DST tests, CalDAV local-server tests, GUI unit tests 126/126 and a headless-backend launch against a seeded service (no virtual display exists in the dev container, so rendered pixels remain CI's gui-smoke job to verify), e2e range section |
+| §18 CLI-only terminal client: TUI removed, bare `timetrack` is `status` (week total first), `status`/`list --json` | `cli/src/` (ADR 0016) | CLI unit tests (default command, `tui` refused, JSON shapes) + e2e CLI-only section |
+| §17 SQLite store behind the existing wire: `timetrack-store` (WAL, tombstones/device metadata), one-transaction mutation diffs, JSON checkpoint+journal auto-imported once and left byte-identical, ids preserved | `store/src/`, `service/src/interface/` (ADR 0014) | store unit tests (round-trip, tombstones, import-once, corrupt/too-new refusals), service tests (restart, write-lock rollback, legacy import), e2e store section |
+| §16 Local-socket IPC: length-prefixed frames, one request per connection, `Changed` subscription, socket ownership = single instance, client auto-spawn (sibling binary, override-guarded), socket-only serving with no bus | `proto/src/socket.rs`, `service/src/socket.rs` (ADR 0013) | proto socket tests (frames, caps, paths, round-trip), service socket tests (round-trip, typed refusals, stale/owned socket), tray real-service rig over socket, e2e bus-less status section, scratch-home auto-spawn check |
+| §16 platform data dirs (Linux XDG unchanged, macOS Application Support, Windows LOCALAPPDATA) + native Windows/macOS CI job for the portable stack | `service/src/platform.rs`, `.github/workflows/ci.yml` (`cross`) | pure per-OS unit tests on Linux; local `cargo check` of core/proto/CLI/tray for `x86_64-pc-windows-gnu` and `x86_64-apple-darwin` (store needs a native C toolchain, so it is proved by the CI job, not locally) |
+| §19-adjacent client slices: `list --search` (#131, server-side `ListEntries`, totals unfiltered) and `import` of our own CSV (#132, match-by-name projects, whole-second dedupe, `--dry-run`, notes restored over the socket) | `core/src/export.rs::parse_export_csv`, `cli/src/` | core round-trip/refusal tests, CLI filter/plan tests, e2e search-import section (own-export no-op, foreign row, re-import skip) |
+| §19 `.ics` external sources, CLI surface: core parser (VEVENT/VTODO, TZID/floating/UTC, folding, durations; all-day/no-UID skipped, RRULE first occurrence only), store schema, service fetch (file + capped HTTPS, read-only), socket wire, `source-add`/`sources`/`refresh`/`suggestions`/`confirm`/`dismiss`; confirm creates an `External` entry | `core/src/ics.rs`, `store/src/`, `service/src/interface/`, `cli/src/` | core parser tests, store dedupe/decide tests, service-seam socket round-trip (refresh/confirm/dismiss/set-note), e2e .ics section |
+| §16 recurrence expansion (windowed RRULE: FREQ/INTERVAL/COUNT/UNTIL/BYDAY/BYMONTHDAY/BYMONTH/EXDATE, wall-clock across DST, refresh window −31d…+93d), CalDAV read-only collections (PROPFIND+GET, Basic auth from userinfo + `TIMETRACK_CALDAV_PASSWORD`, passwords refused in locators), GUI suggestions section on Home, custom date-range export (#133, started-at-wins) | `core/src/ics.rs`, `service/src/caldav.rs`, `gui/src/app/render/home.rs`, `core/src/export.rs` | core recurrence/DST tests, CalDAV local-server tests, GUI unit tests 198/198 (739 workspace tests total) and a headless-backend launch against a seeded service, e2e range section |
+| §19 GUI source editor + CalDAV OS credentials (#149), discovery (#150), incremental sync (#151), source edit/removal (#153), and CalDAV HTTPS/loopback + no-cross-origin/downgrade credential redirect boundary | `service/src/caldav.rs`, `service/src/credentials.rs`, `service/src/interface/sources.rs`, `gui/src/app/dialogs/source.rs` | local-server redirect/downgrade/HTTPS-boundary tests, service credential/discovery/incremental tests, CLI + GUI tests |
+| §16 Hardened local-socket transport: per-user socket/pipe derivation, Windows owner-only pipe ACL, cross-platform `CALL_TIMEOUT`, atomic `File::try_lock()` single-instance ownership, bounded worker/subscriber concurrency | `proto/src/socket.rs`, `service/src/socket.rs` | wedged-peer timeout test, 8-thread concurrent `serve_at` single-owner test, per-OS path/pipe tests |
+| §16/#17 Wire v2 (`SOCKET_API_VERSION = 2`), persisted store `revision`, targeted delta mutations with pre-image rollback (no whole-store clone), DST-aware bounded snapshots (≤200 entries / ≤256 KiB at 20k entries), composite `WorkspaceState`, server-side `ListEntries`, live `VersionMismatch`, and sync-first `timetrack-proto::Client` with Linux-only `desktop-notify` | `store/src/`, `proto/src/`, `service/src/`, `cli/src/`, `gui/src/`, `tray/src/` | 20k-entry frame-size & mutation tests, Rome DST week-window tests, write-lock rollback test, `VersionMismatch` probe test, e2e + tray real-service rig |
+| §20 Folder sync (#171–#176, ADR 0020): encrypted envelopes, source UUIDs + tombstones, confirmed external UIDs, watermark compaction + peer quarantine + repair, CLI + GUI sync & conflict review | `service/src/sync/`, `store/src/sync.rs`, `cli/src/cmd/sync.rs`, `gui/src/app/source_sync.rs` | multi-device merge/compaction/quarantine/repair tests, store sync-metadata tests, CLI/GUI sync tests |
 | #129 D-Bus service transport retired: socket-only service and client, tray fake re-served over socket frames, e2e oracle is `timetrack snapshot`, service/CLI drop zbus (notifications and the tray menu remain D-Bus protocols, as they are) | ADR 0017, `proto/src/lib.rs`, `service/src/main.rs`, `scripts/e2e.sh` | all crate tests green after removal, e2e 159 checks with no session bus started |
 | §16 Windows installer (#158): per-user Inno Setup package (GUI+CLI+service+tray, Start Menu/desktop/PATH, tray autostart), `%LOCALAPPDATA%\timetrack` preserved on install/upgrade/repair/uninstall, Authenticode signing via maintainer secrets with an explicit unsigned fallback | `packaging/windows/` (`timetrack.iss`, `build-installer.ps1`), `.github/workflows/release.yml` (`windows-installer`) | Linux-verifiable checks only (script structure, icon, workflow parse, checksum wiring); ISCC compile, signing, and the clean-VM install→upgrade→uninstall walkthrough stay open until a Windows run |
 | §16 macOS bundle (#159): drag-to-Applications DMG holding `TimeTrack.app` (GUI+CLI+service+tray co-located in `Contents/MacOS` for the sibling spawn, `Info.plist`, generated `.icns`, Hardened Runtime, single-arch Apple-silicon v1), `~/Library/Application Support/timetrack` preserved on install/upgrade/uninstall, Developer-ID signing + notarization + stapling via maintainer secrets with an explicit unsigned fallback | `packaging/macos/` (`Info.plist`, `TimeTrack.entitlements`, `build-bundle.sh`), `.github/workflows/release.yml` (`macos-dmg`) | Linux-verifiable checks only (plist syntax, script checks, workflow parse, checksum wiring); native build, signing, notarization, and the clean-account install→upgrade→uninstall walkthrough stay open until a macOS run |
@@ -595,18 +599,22 @@ specification and the implementation do not quietly diverge.
      above), and the D-Bus service interfaces are since retired
      outright (#129, ADR 0017): the socket is the service's only wire.
   5. §16 Windows/macOS: **data dirs, CI matrix + artifacts, named-pipe
-     transport, GUI portal gating, the Windows installer (#158) and the
+     transport, GUI portal gating, Windows/macOS native trays (`backend_{windows,macos}`), the Windows installer (#158) and the
      macOS app bundle (#159) landed** (table above); still open —
-     native save dialogs/tray per OS.
+     native save dialogs per OS.
   6. §19: **search (#131), CSV import (#132, incl. notes), `.ics` and
-     CalDAV suggestions with recurrence expansion, the GUI
-     suggestions surface, and custom ranges (#133) landed** (table
+     CalDAV suggestions with recurrence expansion, credentials (#149), discovery (#150), incremental sync (#151), GUI suggestions & source editor (#153), and custom ranges (#133) landed** (table
      above); provider-specific APIs **decided: do not build** (ADR
-     0019, #152); still open — a GUI editor for source registration.
+     0019, #152).
 
 ### Known defects and gaps
 
-(none open — the placeholder project names are gone: every name is typed.)
+(Reconciled with `README.md` "Known issues":)
+
+- **No tray icon on stock GNOME.** GNOME Shell provides no StatusNotifierItem watcher, so the tray posts an informational notification instead; quick-add on GNOME works via launcher right-click actions, Home keys `1`–`4`, or `timetrack quick --notify`.
+- **Corrupt or newer stores are refused, not repaired** (`§2` / `§17` rule): the service exits rather than starting empty on damaged SQLite files or databases from a newer schema.
+- **Stopwatch-era stores cannot be migrated:** pre-project stores are refused rather than guessed onto projects.
+- **GUI export preview shows at most 20 rows** (oldest first in scope) rather than rendering full exports inline.
 
 ## 16. Multiplatform **[DECIDED — v2]**
 
@@ -821,10 +829,8 @@ wins, empty never resolves, ambiguous refuses without mutating. CSV
 import stays match-by-content, so re-importing an export is still a
 no-op.
 
-**Designed (#161, ADR 0020):** one-person sync over a user-held
+**Landed (#161, #171–#176, ADR 0020):** one-person sync over a user-held
 folder — one encrypted snapshot per device, per-record
 last-writer-wins on (`updated_at`, `device_id`), tombstones with
-watermark-plus-horizon compaction, source configs synced without
-secrets, offline-first with pull-before-publish recovery. Design
-only: no implementation ships yet, and the build is split into the
-follow-ups ADR 0020 names (not filed).
+watermark-plus-horizon compaction and peer quarantine, source configs synced without
+secrets, offline-first with pull-before-publish and `repair` recovery, exposed across store, service, CLI, and GUI.

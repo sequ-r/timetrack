@@ -150,13 +150,11 @@ pub fn dispatch(action: TrayAction, ctx: &DispatchContext) {
             let slot = ctx.client.clone();
             let failed = ctx.action_error.clone();
             std::thread::spawn(move || {
-                let result: Result<timetrack_proto::EntryView, ClientError> =
-                    async_io::block_on(async {
-                        // The tray's own connection (#50): the click
-                        // reuses it instead of opening a new one.
-                        let client = shared_client(&slot).ok_or(ClientError::NoService)?;
-                        client.quick_add(&project_id, ms).await
-                    });
+                // The tray's own connection (#50): the click
+                // reuses it instead of opening a new one.
+                let result: Result<timetrack_proto::EntryView, ClientError> = shared_client(&slot)
+                    .ok_or(ClientError::NoService)
+                    .and_then(|client| client.quick_add(&project_id, ms));
                 match result {
                     Ok(entry) => {
                         record_quick_add(&undo, &project_id, &entry.id);
@@ -187,12 +185,11 @@ pub fn dispatch(action: TrayAction, ctx: &DispatchContext) {
             let slot = ctx.client.clone();
             let failed = ctx.action_error.clone();
             std::thread::spawn(move || {
-                let result: Result<(), ClientError> = async_io::block_on(async {
-                    // The tray's own connection (#50): the click reuses
-                    // it instead of opening a new one.
-                    let client = shared_client(&slot).ok_or(ClientError::NoService)?;
-                    client.undo_quick_add(&entry_id).await
-                });
+                // The tray's own connection (#50): the click reuses
+                // it instead of opening a new one.
+                let result: Result<(), ClientError> = shared_client(&slot)
+                    .ok_or(ClientError::NoService)
+                    .and_then(|client| client.undo_quick_add(&entry_id));
                 match &result {
                     Ok(()) => {
                         forget_quick_add_if(&undo, &project_id, &entry_id);
@@ -223,12 +220,11 @@ pub fn dispatch(action: TrayAction, ctx: &DispatchContext) {
             let slot = ctx.client.clone();
             let failed = ctx.action_error.clone();
             std::thread::spawn(move || {
-                let result: Result<(), ClientError> = async_io::block_on(async {
-                    // The tray's own connection (#50): the click reuses
-                    // it instead of opening a new one.
-                    let client = shared_client(&slot).ok_or(ClientError::NoService)?;
-                    client.delete_entry(&entry_id).await
-                });
+                // The tray's own connection (#50): the click reuses
+                // it instead of opening a new one.
+                let result: Result<(), ClientError> = shared_client(&slot)
+                    .ok_or(ClientError::NoService)
+                    .and_then(|client| client.delete_entry(&entry_id));
                 match result {
                     Ok(()) => {
                         report_action(&failed, None);

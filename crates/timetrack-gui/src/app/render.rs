@@ -10,6 +10,9 @@
 
 pub mod export;
 pub mod home;
+pub mod home_model;
+pub mod home_sync;
 pub mod projects;
 pub mod prompts;
+pub mod prompts_model;
 pub mod shell;

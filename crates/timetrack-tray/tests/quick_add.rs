@@ -68,13 +68,11 @@ fn tray_menu_quick_add_undo_and_delete_round_trip() {
         // The tray's worker thread quick-adds over the connection the tray
         // already holds; the entry must land in the store with the
         // 15-minute bucket, tagged quick-add.
-        let client = Client::connect()
-            .await
-            .expect("must connect to the fake service");
+        let client = Client::connect().expect("must connect to the fake service");
         let fifteen = 15 * 60_000;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let snap = client.snapshot().await.expect("snapshot must succeed");
+            let snap = client.snapshot().expect("snapshot must succeed");
             if let Some(entry) = snap
                 .entries
                 .iter()
@@ -122,7 +120,7 @@ fn tray_menu_quick_add_undo_and_delete_round_trip() {
         // The undo worker removes exactly the entry the quick-add created.
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let snap = client.snapshot().await.expect("snapshot must succeed");
+            let snap = client.snapshot().expect("snapshot must succeed");
             let gone = snap
                 .entries
                 .iter()
@@ -152,7 +150,7 @@ fn tray_menu_quick_add_undo_and_delete_round_trip() {
         common::click_when_ready(&menu, "+30m", false, Duration::from_secs(20)).await;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let snap = client.snapshot().await.expect("snapshot must succeed");
+            let snap = client.snapshot().expect("snapshot must succeed");
             if snap
                 .entries
                 .iter()
@@ -176,7 +174,7 @@ fn tray_menu_quick_add_undo_and_delete_round_trip() {
         // its week total intact.
         common::click_when_ready(&menu, "Keep it", true, Duration::from_secs(20)).await;
         async_io::Timer::after(Duration::from_secs(2)).await;
-        let snap = client.snapshot().await.expect("snapshot must succeed");
+        let snap = client.snapshot().expect("snapshot must succeed");
         assert!(
             snap.entries
                 .iter()
@@ -201,7 +199,7 @@ fn tray_menu_quick_add_undo_and_delete_round_trip() {
         .await;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let snap = client.snapshot().await.expect("snapshot must succeed");
+            let snap = client.snapshot().expect("snapshot must succeed");
             let gone = snap
                 .entries
                 .iter()

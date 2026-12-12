@@ -225,12 +225,10 @@ impl ksni::Tray for TimetrackTray {
         let (summary, body) = crate::state::no_watcher_notice();
         eprintln!("timetrack-tray: {summary} ({reason:?}). {body}");
         std::thread::spawn(move || {
-            async_io::block_on(async {
-                // Best effort: a desktop with no watcher may also have
-                // no notification daemon, and the log line above is then
-                // the record. Nothing depends on this landing.
-                let _ = timetrack_proto::desktop_notify(summary, body).await;
-            });
+            // Best effort: a desktop with no watcher may also have
+            // no notification daemon, and the log line above is then
+            // the record. Nothing depends on this landing.
+            let _ = timetrack_proto::desktop_notify(summary, body);
         });
         true
     }

@@ -23,6 +23,7 @@ struct FakeInner {
     store: timetrack_core::JsonStore,
     data: timetrack_core::Store,
     ids: timetrack_core::Counter,
+    revision: u64,
 }
 
 pub struct FakeService {
@@ -32,7 +33,7 @@ pub struct FakeService {
     calls: Mutex<Vec<String>>,
     /// `Changed` subscription senders, notified after each mutation
     /// like the real service's funnel.
-    changed: Mutex<Vec<std::sync::mpsc::Sender<()>>>,
+    changed: Mutex<Vec<std::sync::mpsc::Sender<u64>>>,
 }
 
 impl FakeService {
@@ -51,7 +52,12 @@ impl FakeService {
         }
         let ids = timetrack_core::Counter::continuing(&data);
         let svc = Self {
-            inner: Mutex::new(FakeInner { store, data, ids }),
+            inner: Mutex::new(FakeInner {
+                store,
+                data,
+                ids,
+                revision: 0,
+            }),
             calls: Mutex::new(Vec::new()),
             changed: Mutex::new(Vec::new()),
         };
@@ -76,13 +82,14 @@ impl FakeService {
     }
 
     fn notify_changed(&self) {
+        let rev = self.inner.lock().unwrap().revision;
         self.changed
             .lock()
             .unwrap()
-            .retain(|tx| tx.send(()).is_ok());
+            .retain(|tx| tx.send(rev).is_ok());
     }
 
-    fn subscribe(&self) -> std::sync::mpsc::Receiver<()> {
+    fn subscribe(&self) -> std::sync::mpsc::Receiver<u64> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.changed.lock().unwrap().push(tx);
         rx
@@ -118,6 +125,8 @@ impl FakeService {
             over_24h_days: Vec::new(),
             local_offset_ms: 0,
             tz: "UTC".into(),
+            revision: g.revision,
+            total_entries: g.data.entries.len(),
         }
     }
 
@@ -128,17 +137,28 @@ impl FakeService {
     ) -> Result<timetrack_proto::EntryView, ServiceError> {
         let mut g = self.inner.lock().unwrap();
         let now = now_ms();
-        let FakeInner { data, ids, store } = &mut *g;
+        let FakeInner {
+            data,
+            ids,
+            store,
+            revision,
+        } = &mut *g;
         let entry = timetrack_core::quick_add(data, ids, project_id, duration_ms, now)?;
         store
             .save(data)
             .map_err(|e| ServiceError::Storage(e.to_string()))?;
+        *revision += 1;
         Ok(timetrack_proto::entry_to_view(&entry))
     }
 
     fn undo_quick_add(&self, entry_id: &str) -> Result<(), ServiceError> {
         let mut g = self.inner.lock().unwrap();
-        let FakeInner { data, store, .. } = &mut *g;
+        let FakeInner {
+            data,
+            store,
+            revision,
+            ..
+        } = &mut *g;
         let (id, source) = data
             .get(entry_id)
             .map(|e| (e.id.clone(), e.source))
@@ -156,16 +176,23 @@ impl FakeService {
         store
             .save(data)
             .map_err(|e| ServiceError::Storage(e.to_string()))?;
+        *revision += 1;
         Ok(())
     }
 
     fn delete_entry(&self, entry_id: &str) -> Result<(), ServiceError> {
         let mut g = self.inner.lock().unwrap();
-        let FakeInner { data, store, .. } = &mut *g;
+        let FakeInner {
+            data,
+            store,
+            revision,
+            ..
+        } = &mut *g;
         timetrack_core::delete_entry(data, entry_id)?;
         store
             .save(data)
             .map_err(|e| ServiceError::Storage(e.to_string()))?;
+        *revision += 1;
         Ok(())
     }
 }
@@ -215,8 +242,8 @@ fn handle_fake_conn(mut stream: ConnStream, fake: Arc<FakeService>) {
         if write_frame(&mut stream, &Frame::Reply(Ok(Response::Subscribed))).is_err() {
             return;
         }
-        while rx.recv().is_ok() {
-            if write_frame(&mut stream, &Frame::Changed).is_err() {
+        while let Ok(rev) = rx.recv() {
+            if write_frame(&mut stream, &Frame::Changed(rev)).is_err() {
                 return;
             }
         }

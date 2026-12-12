@@ -88,7 +88,7 @@ impl TimetrackView {
                 })
         };
 
-        if self.snapshot.projects.is_empty() {
+        if self.cache.snapshot.projects.is_empty() {
             return div()
                 .flex_1()
                 .flex_col()
@@ -103,12 +103,12 @@ impl TimetrackView {
                 .into_any_element();
         }
 
-        let rows = self.snapshot.projects.iter().map(|p| {
+        let rows = self.cache.snapshot.projects.iter().map(|p| {
             // Both columns come from the service's aggregates, never re-summed
             // here: the snapshot may carry only recent entries while the
             // aggregates cover the whole store, and re-summing under-reports
             // a large store's all-time column next to a correct week column.
-            let (week, all) = self.snapshot.project_totals(&p.id);
+            let (week, all) = self.cache.snapshot.project_totals(&p.id);
             let id = p.id.clone();
             let name = timetrack_core::sanitize_display(&p.name);
             // The project's colour, if it has one, else the neutral row grey.

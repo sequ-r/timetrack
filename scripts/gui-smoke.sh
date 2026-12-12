@@ -853,4 +853,10 @@ fi
 
 echo
 echo "== $pass passed, $fail failed, $skipped skipped =="
-[ "$fail" = 0 ]
+if [ "$fail" != 0 ]; then
+  exit 1
+fi
+if [ "$skipped" -gt 0 ] && [ "${TT_ALLOW_SKIP:-0}" != 1 ]; then
+  echo "error: $skipped check(s) were skipped; rerun with TT_ALLOW_SKIP=1 to accept skipped checks" >&2
+  exit 1
+fi

@@ -55,6 +55,15 @@ jobs:
           cache: "false" # formatting reads no dependencies
       - run: cargo fmt --all -- --check
 
+  arch:
+    name: arch checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bash scripts/check-arch.sh
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest

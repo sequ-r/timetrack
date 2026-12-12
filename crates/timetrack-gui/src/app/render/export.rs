@@ -40,7 +40,7 @@ impl TimetrackView {
         }
         // Drawing only (labels and preview): the export click below
         // re-resolves strictly before anything is computed or sent.
-        let tz = display_tz(&self.snapshot);
+        let tz = display_tz(&self.cache.snapshot);
         div()
             .id("export-scroll")
             .flex_1()
@@ -60,13 +60,13 @@ impl TimetrackView {
                     .text_color(rgba(theme::STRONG_TEXT))
                     .child(format!(
                         "{} entries · {} this week · {} all time",
-                        self.snapshot.entries.len(),
-                        timetrack_core::format_duration(self.snapshot.week.total_ms),
-                        timetrack_core::format_duration(self.snapshot.total_ms),
+                        self.cache.snapshot.entries.len(),
+                        timetrack_core::format_duration(self.cache.snapshot.week.total_ms),
+                        timetrack_core::format_duration(self.cache.snapshot.total_ms),
                     )),
             )
             .child(self.render_export_scope())
-            .child(if self.export_picker.is_range() {
+            .child(if self.export.picker.is_range() {
                 self.render_export_range(&tz).into_any_element()
             } else {
                 self.render_export_anchor(&tz).into_any_element()
@@ -118,7 +118,7 @@ impl TimetrackView {
             div()
                 .pt_1()
                 .text_color(rgba(theme::STRONG_TEXT))
-                .child(self.export_picker.range.period_id(tz)),
+                .child(self.export.picker.range.period_id(tz)),
         );
         section = section.child(
             div()
@@ -137,7 +137,7 @@ impl TimetrackView {
                 .text_color(rgba(theme::HINT_TEXT))
                 .child("t type a from day · click a day to retype it · enter set · esc cancel"),
         );
-        if let Some(err) = &self.export_picker.range.error {
+        if let Some(err) = &self.export.picker.range.error {
             section = section.child(
                 div()
                     .pt_1()
@@ -153,7 +153,7 @@ impl TimetrackView {
     /// places the caret at the click (#127), like the anchor field —
     /// and a drag selects.
     fn render_range_field(&self, end: RangeEnd, id: &'static str) -> impl IntoElement {
-        let range = &self.export_picker.range;
+        let range = &self.export.picker.range;
         let editing = range.editing == Some(end);
         let (text, caret) = match end {
             RangeEnd::From => (&range.from_text, &range.from_caret),
@@ -191,7 +191,7 @@ impl TimetrackView {
     /// The ANCHOR section: the stepper, the typed day and its hint, plus any
     /// error from a bad day.
     fn render_export_anchor(&self, tz: &timetrack_core::Tz) -> impl IntoElement {
-        let picker_active = self.export_picker.is_active();
+        let picker_active = self.export.picker.is_active();
         let mut section = div().child(
             div()
                 .pt_3()
@@ -211,19 +211,19 @@ impl TimetrackView {
                     } else {
                         rgba(theme::HINT_TEXT)
                     })
-                    .child(self.export_picker.period_label(tz)),
+                    .child(self.export.picker.period_label(tz)),
             );
             row = row.child(self.render_step_button("anchor-next", "next >", 1));
             section = section.child(row);
         }
         {
-            let field_text = if self.export_picker.editing {
+            let field_text = if self.export.picker.editing {
                 super::super::textline::render_with_caret(
-                    &self.export_picker.anchor_text,
-                    &self.export_picker.caret,
+                    &self.export.picker.anchor_text,
+                    &self.export.picker.caret,
                 )
             } else {
-                self.export_picker.anchor_text.clone()
+                self.export.picker.anchor_text.clone()
             };
             let entity = self.entity.clone();
             let mut field = div()
@@ -232,7 +232,7 @@ impl TimetrackView {
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .bg(if self.export_picker.editing {
+                .bg(if self.export.picker.editing {
                     rgba(theme::RAISED_BG)
                 } else {
                     rgba(theme::TRANSPARENT)
@@ -291,7 +291,7 @@ impl TimetrackView {
                     .child("anchor ignored for all time"),
             );
         }
-        if let Some(err) = &self.export_picker.error {
+        if let Some(err) = &self.export.picker.error {
             section = section.child(
                 div()
                     .pt_1()
@@ -361,11 +361,11 @@ impl TimetrackView {
                                 // that changed between the last paint and
                                 // the click would have put the file in a
                                 // directory named for a different week.
-                                match snapshot_tz(&view.snapshot) {
+                                match snapshot_tz(&view.cache.snapshot) {
                                     Ok(tz) => {
                                         let request = export_request(
                                             button_scope,
-                                            view.export_picker.anchor_ms,
+                                            view.export.picker.anchor_ms,
                                             now_ms(),
                                             &tz,
                                         );
@@ -400,12 +400,12 @@ impl TimetrackView {
                     .when_some(entity, move |el, entity| {
                         el.on_click(move |_ev, _window, cx| {
                             entity.update(cx, |view, cx| {
-                                match snapshot_tz(&view.snapshot) {
+                                match snapshot_tz(&view.cache.snapshot) {
                                     Ok(tz) => {
-                                        let range = &view.export_picker.range;
+                                        let range = &view.export.picker.range;
                                         let (from_ms, to_ms) = (range.from_ms, range.to_ms);
                                         if !range.is_ordered(&tz) {
-                                            view.export_picker.range.error =
+                                            view.export.picker.range.error =
                                                 Some("the range ends before it starts".to_string());
                                         } else {
                                             view.send(Action::ExportCsv(ExportCall::Range(
@@ -430,9 +430,10 @@ impl TimetrackView {
                 .text_sm()
                 .text_color(rgba(theme::HINT_TEXT))
                 .child(export_location_text(
-                    self.export_last_dest
+                    self.export
+                        .last_dest
                         .as_deref()
-                        .map(|dest| (dest, self.export_last_via_portal)),
+                        .map(|dest| (dest, self.export.last_via_portal)),
                 )),
         );
         section
@@ -452,23 +453,24 @@ impl TimetrackView {
         );
         // The range preview follows the two typed days; the scoped preview
         // keeps following the picker's scope plus anchor.
-        let preview = if self.export_picker.is_range() {
+        let preview = if self.export.picker.is_range() {
             export_preview_entries_between(
-                &self.snapshot,
-                self.export_picker.range.from_ms,
-                self.export_picker.range.to_ms,
+                &self.cache.snapshot,
+                self.export.picker.range.from_ms,
+                self.export.picker.range.to_ms,
                 tz,
             )
         } else {
             export_preview_entries(
-                &self.snapshot,
-                self.export_picker.scope,
-                self.export_picker.anchor_ms,
+                &self.cache.snapshot,
+                self.export.picker.scope,
+                self.export.picker.anchor_ms,
                 tz,
             )
         };
         for e in preview.iter().take(20) {
             let project = self
+                .cache
                 .snapshot
                 .projects
                 .iter()
@@ -509,7 +511,7 @@ impl TimetrackView {
     ) -> impl IntoElement {
         // A scope pill never shows selected under the range choice: the
         // scope is parked, not showing, while the range is.
-        let selected = !self.export_picker.is_range() && self.export_picker.scope == scope;
+        let selected = !self.export.picker.is_range() && self.export.picker.scope == scope;
         self.render_choice_pill(id, label, selected, Choice::Scope(scope))
     }
 
@@ -519,7 +521,7 @@ impl TimetrackView {
         self.render_choice_pill(
             "scope-range",
             "Range",
-            self.export_picker.is_range(),
+            self.export.picker.is_range(),
             Choice::Range,
         )
     }
@@ -554,13 +556,13 @@ impl TimetrackView {
                 el.on_click(move |_ev, _window, cx| {
                     entity.update(cx, |view, cx| {
                         match choice {
-                            Choice::Scope(scope) => match snapshot_tz(&view.snapshot) {
-                                Ok(tz) => view.export_picker.set_scope(scope, &tz),
+                            Choice::Scope(scope) => match snapshot_tz(&view.cache.snapshot) {
+                                Ok(tz) => view.export.picker.set_scope(scope, &tz),
                                 Err(e) => {
                                     view.status = Some(StatusMsg::local(e.to_string()));
                                 }
                             },
-                            Choice::Range => view.export_picker.select_range(),
+                            Choice::Range => view.export.picker.select_range(),
                         }
                         cx.notify();
                     });
@@ -576,7 +578,7 @@ impl TimetrackView {
         label: &'static str,
         delta: i32,
     ) -> impl IntoElement {
-        let active = self.export_picker.is_active();
+        let active = self.export.picker.is_active();
         let entity = self.entity.clone();
         let mut button = div()
             .id(ElementId::from(id))

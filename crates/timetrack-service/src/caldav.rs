@@ -168,15 +168,108 @@ fn resolve_against(base_url: &str, location: &str) -> String {
     format!("{scheme}://{host}{dir}{location}")
 }
 
+/// Parse `http(s)` URL origin parts as `(lowercase_scheme, lowercase_host, effective_port)`.
+/// Rejects non-http(s) schemes, empty hosts, and malformed ports/IPv6 brackets.
+fn parse_origin_parts(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let (host, explicit_port) = if let Some(after_open) = hostport.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        if close == 0 {
+            return None;
+        }
+        let host = &hostport[..=close + 1];
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            Some(port_str.parse::<u16>().ok()?)
+        };
+        (host, port)
+    } else if let Some((host, port_str)) = hostport.split_once(':') {
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        (host, Some(port_str.parse::<u16>().ok()?))
+    } else {
+        if hostport.is_empty() || hostport.contains(['[', ']']) {
+            return None;
+        }
+        (hostport, None)
+    };
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    Some((
+        scheme,
+        host.to_ascii_lowercase(),
+        explicit_port.unwrap_or(default_port),
+    ))
+}
+
+/// Whether a CalDAV URL is allowed to carry credentials: `https://` with
+/// a non-empty host, or `http://` targeting a loopback host (`localhost`,
+/// `127.0.0.1`, `[::1]`).
+pub fn is_allowed_caldav_url(url: &str) -> bool {
+    let Some((scheme, host, _port)) = parse_origin_parts(url) else {
+        return false;
+    };
+    if scheme == "https" {
+        return true;
+    }
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (parse_origin_parts(a), parse_origin_parts(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+fn check_redirect_origin(
+    from_url: &str,
+    location: &str,
+    auth: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let next_url = resolve_against(from_url, location);
+    if auth.is_some() && !same_origin(from_url, &next_url) {
+        let target = origin_of(&next_url).unwrap_or_else(|| next_url.clone());
+        return Err(format!(
+            "refusing to follow authenticated CalDAV redirect from {from_url} to {target}: \
+             cross-origin or protocol-downgrade redirects are not allowed"
+        ));
+    }
+    Ok(next_url)
+}
+
 /// The `scheme://host[:port]` half of an http(s) URL, or `None` when
 /// the endpoint is not one (discovery derives `/.well-known/caldav`
 /// from it, so anything else is refused up front).
 fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let host = rest.split('/').next().filter(|h| !h.is_empty())?;
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|h| !h.is_empty())?;
     Some(format!("{scheme}://{host}"))
 }
 
@@ -405,6 +498,12 @@ fn dav_request(
     if_none_match: Option<&str>,
     auth: Option<(&str, &str)>,
 ) -> Result<DavResponse, String> {
+    if auth.is_some() && !is_allowed_caldav_url(url) {
+        return Err(format!(
+            "refusing to send CalDAV credentials to {url}: HTTPS is required \
+             for authenticated CalDAV endpoints (http:// is allowed only for loopback)"
+        ));
+    }
     let mut method = method.to_string();
     let mut url = url.to_string();
     let mut body = body.map(<[u8]>::to_vec);
@@ -441,7 +540,7 @@ fn dav_request(
                 .map(str::to_string);
             match location {
                 Some(next) if !next.trim().is_empty() => {
-                    url = resolve_against(&url, &next);
+                    url = check_redirect_origin(&url, &next, auth)?;
                     if status == 303 {
                         // 303 always becomes a GET; 301/302 keep the
                         // method here (only POST rewrites by history),
@@ -1196,76 +1295,25 @@ pub fn fetch_calendar_with_auth(
     fetch_calendar_with(&url, auth)
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        // PROPFIND is a WebDAV method, outside ureq's standard set.
-        .allow_non_standard_methods(true)
-        .build()
-        .into()
-}
-
-fn with_auth(
-    req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
-    auth: Option<(&str, &str)>,
-) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-    match auth {
-        Some((u, p)) => req.header(
-            "Authorization",
-            format!("Basic {}", base64(format!("{u}:{p}").as_bytes())),
-        ),
-        None => req,
-    }
-}
+const DISPLAYNAME_QUERY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+     <d:propfind xmlns:d=\"DAV:\"><d:prop><d:displayname/></d:prop></d:propfind>";
 
 fn fetch_calendar_with(
     collection_url: &str,
     auth: Option<(&str, &str)>,
 ) -> Result<Vec<String>, String> {
-    let agent = agent();
-    let listing = {
-        let mut builder = ureq::http::Request::builder()
-            .method("PROPFIND")
-            .uri(collection_url)
-            .header("Depth", "1")
-            .header("Content-Type", "application/xml; charset=utf-8");
-        if let Some((u, p)) = auth {
-            builder = builder.header(
-                "Authorization",
-                format!("Basic {}", base64(format!("{u}:{p}").as_bytes())),
-            );
-        }
-        let request = builder
-            .body(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-                 <d:propfind xmlns:d=\"DAV:\"><d:prop><d:displayname/></d:prop></d:propfind>"
-                    .as_bytes()
-                    .to_vec(),
-            )
-            .map_err(|e| format!("listing {collection_url} failed: {e}"))?;
-        let mut response = agent
-            .run(request)
-            .map_err(|e| format!("listing {collection_url} failed: {e}"))?;
-        String::from_utf8_lossy(&read_capped(
-            &mut response,
-            MAX_LISTING_BYTES,
-            "the listing",
-        )?)
-        .into_owned()
-    };
+    let agent = discovery_agent();
+    let (final_url, listing) = propfind(&agent, collection_url, "1", DISPLAYNAME_QUERY, auth)?;
     let mut texts = Vec::new();
     for href in extract_hrefs(&listing)
         .into_iter()
-        .filter(|h| h.split('?').next().is_some_and(|p| p.ends_with(".ics")))
+        .filter(|h| is_ics_href(h))
         .take(MAX_RESOURCES)
     {
-        let url = resolve_href(collection_url, &href);
-        match with_auth(agent.get(&url), auth).call() {
-            Ok(mut response) => {
-                if let Ok(bytes) = read_capped(&mut response, MAX_RESOURCE_BYTES, "a calendar") {
-                    texts.push(String::from_utf8_lossy(&bytes).into_owned());
-                }
-            }
+        let url = resolve_href(&final_url, &href);
+        match conditional_get(&agent, &url, None, auth) {
+            Ok(GetOutcome::Fetched { body, .. }) => texts.push(body),
+            Ok(GetOutcome::NotModified) => {}
             Err(e) => {
                 eprintln!("timetrack-service: caldav GET {url} failed ({e}); skipped");
             }
@@ -1274,10 +1322,10 @@ fn fetch_calendar_with(
     if texts.is_empty() {
         // Some servers hand out one .ics for the whole collection at
         // the collection URL itself; a plain GET covers that shape.
-        if let Ok(mut response) = with_auth(agent.get(collection_url), auth).call()
-            && let Ok(bytes) = read_capped(&mut response, MAX_RESOURCE_BYTES, "the calendar")
+        if let Ok(GetOutcome::Fetched { body, .. }) =
+            conditional_get(&agent, &final_url, None, auth)
         {
-            texts.push(String::from_utf8_lossy(&bytes).into_owned());
+            texts.push(body);
         }
     }
     if texts.is_empty() {
@@ -2313,5 +2361,169 @@ mod tests {
         assert_eq!(content_hash("BODY-A"), content_hash("BODY-A"));
         assert_ne!(content_hash("BODY-A"), content_hash("BODY-B"));
         assert_eq!(content_hash("BODY-A").len(), 16);
+    }
+
+    #[test]
+    fn authenticated_cross_origin_redirect_refuses_without_touching_target() {
+        use fake::{Answer, spawn};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        // Second local server: any connection at all would record a request
+        // (and fail the zero-request assertion below).
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_base = format!("http://{}", target_listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let target_server = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            while !stop_flag.load(Ordering::Relaxed) {
+                match target_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        received.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            received
+        });
+
+        let redirect_target = format!("{target_base}/steal/");
+        // Four requests total: fetch_calendar_with_auth (1), discover_collections
+        // (2: /.well-known/caldav then /), fetch_calendar_incremental (1).
+        let (base, server) = spawn(4, move |_, _, _| Answer::redirect(&redirect_target));
+
+        let err = fetch_calendar_with_auth(&format!("{base}/cal/"), Some(("alice", "secret")))
+            .unwrap_err();
+        assert!(err.contains(&target_base), "names target origin: {err}");
+
+        let err = discover_collections(&format!("{base}/"), Some(("alice", "secret"))).unwrap_err();
+        assert!(err.contains(&target_base), "names target origin: {err}");
+
+        let err = fetch_calendar_incremental(
+            &format!("{base}/cal/"),
+            Some(("alice", "secret")),
+            &SyncState::default(),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains(&target_base), "names target origin: {err}");
+
+        stop.store(true, Ordering::Relaxed);
+        let target_log = target_server.join().unwrap();
+        assert!(
+            target_log.is_empty(),
+            "second server must receive zero requests / no Authorization: {target_log:?}"
+        );
+        let log = server.join().unwrap();
+        assert_eq!(log.len(), 4);
+    }
+
+    #[test]
+    fn authenticated_protocol_downgrade_redirect_is_refused() {
+        use fake::{Answer, spawn};
+
+        assert!(same_origin(
+            "https://CAL.EXAMPLE:443/dav/",
+            "HTTPS://cal.example/other"
+        ));
+        assert!(same_origin(
+            "http://[::1]:8080/dav/",
+            "http://[::1]:8080/other"
+        ));
+        assert!(!same_origin(
+            "http://[::1]:8080/dav/",
+            "http://[::1]:9090/dav/"
+        ));
+        assert!(!same_origin(
+            "https://cal.example/dav/",
+            "http://cal.example/dav/"
+        ));
+        assert!(!same_origin(
+            "https://cal.example:443/dav/",
+            "http://cal.example:80/dav/"
+        ));
+
+        let err = check_redirect_origin(
+            "https://cal.example/dav/",
+            "http://cal.example/dav/",
+            Some(("alice", "secret")),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("http://cal.example"),
+            "names downgraded origin: {err}"
+        );
+
+        let (base, server) = spawn(1, |_, _, _| Answer {
+            status: "302 Found".to_string(),
+            headers: vec![(
+                "Location".to_string(),
+                "https://127.0.0.1:8443/dav/".to_string(),
+            )],
+            body: String::new(),
+        });
+        let agent = discovery_agent();
+        let err = match dav_request(
+            &agent,
+            "PROPFIND",
+            &format!("{base}/dav/"),
+            Some("0"),
+            Some(PRINCIPAL_QUERY.as_bytes()),
+            None,
+            Some(("alice", "secret")),
+        ) {
+            Ok(_) => panic!("scheme-changing redirect must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("https://127.0.0.1:8443"),
+            "names redirected origin: {err}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_loopback_http_is_refused_while_loopback_and_https_are_allowed() {
+        assert!(is_allowed_caldav_url("https://calendar.example/dav/"));
+        assert!(is_allowed_caldav_url("HTTPS://CALENDAR.EXAMPLE:8443/dav/"));
+        assert!(is_allowed_caldav_url("https://alice@calendar.example/dav/"));
+        assert!(is_allowed_caldav_url("http://127.0.0.1:8080/dav/"));
+        assert!(is_allowed_caldav_url("http://localhost/dav/"));
+        assert!(is_allowed_caldav_url("http://LOCALHOST:8080/dav/"));
+        assert!(is_allowed_caldav_url("http://[::1]/dav/"));
+        assert!(is_allowed_caldav_url("http://[::1]:8080/dav/"));
+        assert!(is_allowed_caldav_url("http://alice@localhost:8080/dav/"));
+
+        assert!(!is_allowed_caldav_url("http://calendar.example/dav/"));
+        assert!(!is_allowed_caldav_url("http://localhost.evil.com/dav/"));
+        assert!(!is_allowed_caldav_url("http://127.0.0.1.evil.com/dav/"));
+        assert!(!is_allowed_caldav_url("https:///dav/"));
+        assert!(!is_allowed_caldav_url("file:///cal.ics"));
+        assert!(!is_allowed_caldav_url(""));
+
+        for err in [
+            fetch_calendar_with_auth("http://calendar.example/dav/", Some(("alice", "secret")))
+                .unwrap_err(),
+            fetch_calendar_incremental(
+                "http://calendar.example/dav/",
+                Some(("alice", "secret")),
+                &SyncState::default(),
+                &[],
+            )
+            .unwrap_err(),
+            discover_collections("http://calendar.example/dav/", Some(("alice", "secret")))
+                .unwrap_err(),
+        ] {
+            assert!(err.contains("HTTPS"), "explains HTTPS requirement: {err}");
+        }
     }
 }

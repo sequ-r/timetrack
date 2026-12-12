@@ -12,3 +12,6 @@ timetrack-core = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+timetrack-core = { workspace = true, features = ["test-support"] }

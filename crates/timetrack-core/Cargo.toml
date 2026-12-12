@@ -7,6 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Domain model, entry rules, aggregation and storage for TimeTrack"
 
+[features]
+default = []
+# Exposes legacy JsonStore writers (`save`, `append`, `journal_len`) for
+# importer and fake-service test fixtures only. Production builds only
+# compile the legacy import reader (`JsonStore::load`).
+test-support = []
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

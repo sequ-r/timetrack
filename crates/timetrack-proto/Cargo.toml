@@ -5,19 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared D-Bus contract and client for TimeTrack"
+description = "Shared local-socket wire contract and client for TimeTrack"
+
+[features]
+default = []
+# Freedesktop desktop notifications (`org.freedesktop.Notifications`) on Linux
+# only; enabled by client binaries (CLI, tray) that emit them so the service
+# and non-Linux builds never pull in `zbus`.
+desktop-notify = ["dep:async-io", "dep:zbus"]
 
 [dependencies]
 timetrack-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-zbus = { workspace = true }
-async-io = { workspace = true }
-futures-lite = { workspace = true }
 anyhow = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
 
 # Windows named pipes behind the same socket contract (§16). Sync API
 # only: no async features, so no tokio enters through here either.
 [target.'cfg(windows)'.dependencies]
 interprocess = { version = "2", default-features = false }
+widestring = "1"

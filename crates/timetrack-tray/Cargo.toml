@@ -13,14 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 timetrack-core = { workspace = true }
-timetrack-proto = { workspace = true }
+timetrack-proto = { workspace = true, features = ["desktop-notify"] }
 anyhow = { workspace = true }
-async-io = { workspace = true }
 
 # Linux-only tray backend (StatusNotifier via ksni, single-instance via
 # zbus): the neutral core above compiles on every target, and the
 # Windows/macOS backends (#155/#156) add their own gated deps below.
 [target.'cfg(target_os = "linux")'.dependencies]
+async-io = { workspace = true }
 zbus = { workspace = true }
 ksni = { workspace = true }
 
@@ -64,4 +64,5 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 libc = { version = "0.2" }
 
 [dev-dependencies]
+timetrack-core = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }

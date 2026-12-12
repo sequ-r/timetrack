@@ -28,12 +28,24 @@ use gpui::{
     ParentElement, Pixels, Point, Style, Window, div, px, relative,
 };
 
+use std::collections::HashMap;
+
 use super::TimetrackView;
+use super::dialogs::ActiveModal;
 use super::dialogs::entry::DialogField;
 use super::dialogs::source::SourceField;
 use super::dialogs::sync::SyncField;
 use super::export::picker::RangeEnd;
 use super::textline::{self, Caret};
+
+/// Grouped mouse text-selection state owned by `TimetrackView`.
+#[derive(Default)]
+pub(crate) struct MouseState {
+    /// The field a click-drag started in, while the button is held (#127).
+    pub(crate) drag: Option<MouseField>,
+    /// Where each mouse field's text painted last (#127).
+    pub(crate) field_bounds: HashMap<MouseField, Bounds<Pixels>>,
+}
 
 /// A text field the mouse can place the caret in (#127): the entry
 /// dialog's three text rows, the two single-field prompts, the source
@@ -194,12 +206,12 @@ pub(crate) fn field_prefix(field: MouseField) -> &'static str {
 impl TimetrackView {
     /// Remember where a field's text painted, for the next click.
     pub(crate) fn record_field_bounds(&mut self, field: MouseField, bounds: Bounds<Pixels>) {
-        self.field_bounds.insert(field, bounds);
+        self.mouse.field_bounds.insert(field, bounds);
     }
 
     /// Whether a drag started in `field` is still held.
     fn is_dragging(&self, field: MouseField) -> bool {
-        self.mouse_drag == Some(field)
+        self.mouse.drag == Some(field)
     }
 
     /// Whether a mouse field shows its caret: unfocused rows draw
@@ -207,19 +219,22 @@ impl TimetrackView {
     /// [`TimetrackView::mouse_hit_state`]).
     pub(crate) fn mouse_field_focused(&self, field: MouseField) -> bool {
         match field {
-            MouseField::Entry(want) => self.dialog.as_ref().is_some_and(|dlg| dlg.field == want),
-            MouseField::Project => self.project_prompt.is_some(),
-            MouseField::Split => self.split_prompt.is_some(),
-            MouseField::Source(want) => self
-                .source_dialog
-                .as_ref()
-                .is_some_and(|dlg| dlg.field == want),
-            MouseField::Sync(want) => self
-                .sync_dialog
-                .as_ref()
-                .is_some_and(|dlg| dlg.field == want),
-            MouseField::Anchor => self.export_picker.editing,
-            MouseField::Range(end) => self.export_picker.range.editing == Some(end),
+            MouseField::Entry(want) => matches!(
+                self.modal.as_ref(),
+                Some(ActiveModal::Entry(dlg)) if dlg.field == want
+            ),
+            MouseField::Project => matches!(self.modal.as_ref(), Some(ActiveModal::Project(_))),
+            MouseField::Split => matches!(self.modal.as_ref(), Some(ActiveModal::Split(_))),
+            MouseField::Source(want) => matches!(
+                self.modal.as_ref(),
+                Some(ActiveModal::Source(dlg)) if dlg.field == want
+            ),
+            MouseField::Sync(want) => matches!(
+                self.modal.as_ref(),
+                Some(ActiveModal::Sync(dlg)) if dlg.field == want
+            ),
+            MouseField::Anchor => self.export.picker.editing,
+            MouseField::Range(end) => self.export.picker.range.editing == Some(end),
         }
     }
 
@@ -235,7 +250,7 @@ impl TimetrackView {
     /// mid-string and misplace every click past it by a character.
     pub(crate) fn mouse_hit_state(&self, field: MouseField) -> Option<(String, Caret, Pixels)> {
         let (text, caret) = self.mouse_live_text(field)?;
-        let bounds = self.field_bounds.get(&field)?;
+        let bounds = self.mouse.field_bounds.get(&field)?;
         let caret = if self.mouse_field_focused(field) {
             caret.clone()
         } else {
@@ -270,7 +285,9 @@ impl TimetrackView {
     pub(crate) fn mouse_live_text(&self, field: MouseField) -> Option<(&str, &Caret)> {
         match field {
             MouseField::Entry(want) => {
-                let dlg = self.dialog.as_ref()?;
+                let Some(ActiveModal::Entry(dlg)) = self.modal.as_ref() else {
+                    return None;
+                };
                 match want {
                     DialogField::Description => Some((&dlg.description, &dlg.caret)),
                     DialogField::Project => None,
@@ -279,7 +296,9 @@ impl TimetrackView {
                 }
             }
             MouseField::Source(want) => {
-                let dlg = self.source_dialog.as_ref()?;
+                let Some(ActiveModal::Source(dlg)) = self.modal.as_ref() else {
+                    return None;
+                };
                 if !dlg.field_applies(want) {
                     return None;
                 }
@@ -294,7 +313,9 @@ impl TimetrackView {
                 }
             }
             MouseField::Sync(want) => {
-                let dlg = self.sync_dialog.as_ref()?;
+                let Some(ActiveModal::Sync(dlg)) = self.modal.as_ref() else {
+                    return None;
+                };
                 if !dlg.field_applies(want) {
                     return None;
                 }
@@ -305,31 +326,35 @@ impl TimetrackView {
                 }
             }
             MouseField::Project => {
-                let prompt = self.project_prompt.as_ref()?;
+                let Some(ActiveModal::Project(prompt)) = self.modal.as_ref() else {
+                    return None;
+                };
                 Some((&prompt.name, &prompt.caret))
             }
             MouseField::Split => {
-                let prompt = self.split_prompt.as_ref()?;
+                let Some(ActiveModal::Split(prompt)) = self.modal.as_ref() else {
+                    return None;
+                };
                 Some((&prompt.at, &prompt.caret))
             }
             MouseField::Anchor => {
-                if !self.export_picker.is_active() || self.export_picker.is_range() {
+                if !self.export.picker.is_active() || self.export.picker.is_range() {
                     return None;
                 }
-                Some((&self.export_picker.anchor_text, &self.export_picker.caret))
+                Some((&self.export.picker.anchor_text, &self.export.picker.caret))
             }
             MouseField::Range(end) => {
-                if !self.export_picker.is_range() {
+                if !self.export.picker.is_range() {
                     return None;
                 }
                 match end {
                     RangeEnd::From => Some((
-                        &self.export_picker.range.from_text,
-                        &self.export_picker.range.from_caret,
+                        &self.export.picker.range.from_text,
+                        &self.export.picker.range.from_caret,
                     )),
                     RangeEnd::To => Some((
-                        &self.export_picker.range.to_text,
-                        &self.export_picker.range.to_caret,
+                        &self.export.picker.range.to_text,
+                        &self.export.picker.range.to_caret,
                     )),
                 }
             }
@@ -341,44 +366,40 @@ impl TimetrackView {
     /// resolve like focus does.
     pub(crate) fn mouse_field_at(&self, point: Point<Pixels>) -> Option<MouseField> {
         let mut fields = Vec::new();
-        if self.dialog.is_some() {
-            fields.extend(
+        match self.modal.as_ref() {
+            Some(ActiveModal::Entry(_)) => fields.extend(
                 [
                     DialogField::Description,
                     DialogField::Start,
                     DialogField::End,
                 ]
                 .map(MouseField::Entry),
-            );
-        }
-        if self.project_prompt.is_some() {
-            fields.push(MouseField::Project);
-        }
-        if self.split_prompt.is_some() {
-            fields.push(MouseField::Split);
-        }
-        if self.source_dialog.is_some() {
-            fields.extend(
+            ),
+            Some(ActiveModal::Project(_)) => fields.push(MouseField::Project),
+            Some(ActiveModal::Split(_)) => fields.push(MouseField::Split),
+            Some(ActiveModal::Source(_)) => fields.extend(
                 [
                     SourceField::Locator,
                     SourceField::Label,
                     SourceField::Username,
                 ]
                 .map(MouseField::Source),
-            );
+            ),
+            Some(ActiveModal::Sync(_)) => {
+                fields.extend([SyncField::Folder, SyncField::PairingCode].map(MouseField::Sync));
+            }
+            _ => {}
         }
-        if self.sync_dialog.is_some() {
-            fields.extend([SyncField::Folder, SyncField::PairingCode].map(MouseField::Sync));
-        }
-        if self.export_picker.is_active() && !self.export_picker.is_range() {
+        if self.export.picker.is_active() && !self.export.picker.is_range() {
             fields.push(MouseField::Anchor);
         }
-        if self.export_picker.is_range() {
+        if self.export.picker.is_range() {
             fields.push(MouseField::Range(RangeEnd::From));
             fields.push(MouseField::Range(RangeEnd::To));
         }
         fields.into_iter().find(|field| {
-            self.field_bounds
+            self.mouse
+                .field_bounds
                 .get(field)
                 .is_some_and(|bounds| bounds.contains(&point))
         })
@@ -390,37 +411,36 @@ impl TimetrackView {
     /// range day. The mirror of `ime_target` for the platform's caret
     /// rect.
     pub(crate) fn mouse_focused_field(&self) -> Option<MouseField> {
-        if let Some(dlg) = self.dialog.as_ref() {
-            return match dlg.field {
-                DialogField::Project => None,
-                field => Some(MouseField::Entry(field)),
-            };
+        match self.modal.as_ref() {
+            Some(ActiveModal::Entry(dlg)) => {
+                return match dlg.field {
+                    DialogField::Project => None,
+                    field => Some(MouseField::Entry(field)),
+                };
+            }
+            Some(ActiveModal::Project(_)) => return Some(MouseField::Project),
+            Some(ActiveModal::Split(_)) => return Some(MouseField::Split),
+            Some(ActiveModal::Source(dlg)) => {
+                return match dlg.field {
+                    SourceField::Kind
+                    | SourceField::Project
+                    | SourceField::Secret
+                    | SourceField::RemoveCredential => None,
+                    field => Some(MouseField::Source(field)),
+                };
+            }
+            Some(ActiveModal::Sync(dlg)) => {
+                return match dlg.field {
+                    SyncField::Mode => None,
+                    field => Some(MouseField::Sync(field)),
+                };
+            }
+            _ => {}
         }
-        if self.project_prompt.is_some() {
-            return Some(MouseField::Project);
-        }
-        if self.split_prompt.is_some() {
-            return Some(MouseField::Split);
-        }
-        if let Some(dlg) = self.source_dialog.as_ref() {
-            return match dlg.field {
-                SourceField::Kind
-                | SourceField::Project
-                | SourceField::Secret
-                | SourceField::RemoveCredential => None,
-                field => Some(MouseField::Source(field)),
-            };
-        }
-        if let Some(dlg) = self.sync_dialog.as_ref() {
-            return match dlg.field {
-                SyncField::Mode => None,
-                field => Some(MouseField::Sync(field)),
-            };
-        }
-        if self.export_picker.editing {
+        if self.export.picker.editing {
             return Some(MouseField::Anchor);
         }
-        self.export_picker.range.editing.map(MouseField::Range)
+        self.export.picker.range.editing.map(MouseField::Range)
     }
 
     /// Press the mouse at a text offset in a field (#127): focuses the
@@ -430,46 +450,46 @@ impl TimetrackView {
     pub(crate) fn mouse_down(&mut self, field: MouseField, at: usize, shift: bool) {
         match field {
             MouseField::Entry(want) => {
-                let Some(dlg) = self.dialog.as_mut() else {
+                let Some(ActiveModal::Entry(dlg)) = self.modal.as_mut() else {
                     return;
                 };
                 dlg.mouse_down(want, at, shift);
             }
             MouseField::Project => {
-                let Some(prompt) = self.project_prompt.as_mut() else {
+                let Some(ActiveModal::Project(prompt)) = self.modal.as_mut() else {
                     return;
                 };
                 prompt.mouse_down(at, shift);
             }
             MouseField::Split => {
-                let Some(prompt) = self.split_prompt.as_mut() else {
+                let Some(ActiveModal::Split(prompt)) = self.modal.as_mut() else {
                     return;
                 };
                 prompt.mouse_down(at, shift);
             }
             MouseField::Source(want) => {
-                let Some(dlg) = self.source_dialog.as_mut() else {
+                let Some(ActiveModal::Source(dlg)) = self.modal.as_mut() else {
                     return;
                 };
                 dlg.mouse_down(want, at, shift);
             }
             MouseField::Sync(want) => {
-                let Some(dlg) = self.sync_dialog.as_mut() else {
+                let Some(ActiveModal::Sync(dlg)) = self.modal.as_mut() else {
                     return;
                 };
                 dlg.mouse_down(want, at, shift);
             }
             MouseField::Anchor => {
-                self.export_picker.mouse_down_anchor(at, shift);
+                self.export.picker.mouse_down_anchor(at, shift);
             }
             MouseField::Range(end) => {
-                if !self.export_picker.is_range() {
+                if !self.export.picker.is_range() {
                     return;
                 }
-                self.export_picker.range.mouse_down(end, at, shift);
+                self.export.picker.range.mouse_down(end, at, shift);
             }
         }
-        self.mouse_drag = Some(field);
+        self.mouse.drag = Some(field);
     }
 
     /// Drag the mouse to a text offset (#127): extends the press
@@ -481,35 +501,35 @@ impl TimetrackView {
         }
         match field {
             MouseField::Entry(_) => {
-                if let Some(dlg) = self.dialog.as_mut() {
+                if let Some(ActiveModal::Entry(dlg)) = self.modal.as_mut() {
                     dlg.mouse_drag(at);
                 }
             }
             MouseField::Project => {
-                if let Some(prompt) = self.project_prompt.as_mut() {
+                if let Some(ActiveModal::Project(prompt)) = self.modal.as_mut() {
                     prompt.mouse_drag(at);
                 }
             }
             MouseField::Split => {
-                if let Some(prompt) = self.split_prompt.as_mut() {
+                if let Some(ActiveModal::Split(prompt)) = self.modal.as_mut() {
                     prompt.mouse_drag(at);
                 }
             }
             MouseField::Source(_) => {
-                if let Some(dlg) = self.source_dialog.as_mut() {
+                if let Some(ActiveModal::Source(dlg)) = self.modal.as_mut() {
                     dlg.mouse_drag(at);
                 }
             }
             MouseField::Sync(_) => {
-                if let Some(dlg) = self.sync_dialog.as_mut() {
+                if let Some(ActiveModal::Sync(dlg)) = self.modal.as_mut() {
                     dlg.mouse_drag(at);
                 }
             }
             MouseField::Anchor => {
-                self.export_picker.mouse_drag_anchor(at);
+                self.export.picker.mouse_drag_anchor(at);
             }
             MouseField::Range(_) => {
-                self.export_picker.range.mouse_drag(at);
+                self.export.picker.range.mouse_drag(at);
             }
         }
     }
@@ -517,7 +537,7 @@ impl TimetrackView {
     /// Release the mouse button: ends any drag. Reports whether one was
     /// held, so stray releases paint no frame.
     pub(crate) fn mouse_up(&mut self) -> bool {
-        self.mouse_drag.take().is_some()
+        self.mouse.drag.take().is_some()
     }
 }
 

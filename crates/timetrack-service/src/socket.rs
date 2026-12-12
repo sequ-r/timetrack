@@ -7,26 +7,82 @@
 
 //! The local-socket server (REQUIREMENTS §16, ADR 0013).
 //!
-//! Dual-served beside D-Bus through the transition: the same
-//! [`EntryService`] answers both transports, each request dispatching
-//! onto the same methods the bus wrappers call, and a mutation made
-//! over either one announces `Changed` on both (the funnel notifies
-//! socket subscribers; the wrappers emit the bus signal).
+//! [`EntryService`] answers requests over the local socket, and a mutation
+//! notifies all connected `Changed(revision)` socket subscribers via the
+//! funnel.
 //!
 //! Socket ownership is the single-instance mechanism the bus name used
-//! to be alone: serving starts by probing the socket — a live answer
-//! means another service already owns it and this process is a second
-//! copy, which has exited harmlessly since the AppImage era. A socket
-//! file nobody answers on is stale and is replaced.
+//! to be alone: serving starts by acquiring an exclusive OS file lock
+//! on a sibling `.lock` file — `WouldBlock` means another service
+//! already owns it and this process is a second copy, which has exited
+//! harmlessly since the AppImage era. Once the lock is held, any stale
+//! socket file left behind by a crash is safely replaced.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 use timetrack_proto::ServiceError;
 use timetrack_proto::socket::{
-    ConnStream, Frame, Listener, Request, Response, SOCKET_API_VERSION, SocketClient, read_frame,
+    ConnStream, Frame, Listener, Request, Response, SOCKET_API_VERSION, read_frame,
     set_read_timeout, socket_path, write_frame,
 };
+
+const MAX_CONCURRENT_REQUESTS: usize = 32;
+const MAX_SUBSCRIBERS: usize = 64;
+
+struct PermitPool {
+    max: usize,
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+struct Permit {
+    pool: Arc<PermitPool>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut active = self.pool.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.pool.available.notify_one();
+    }
+}
+
+impl PermitPool {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> Permit {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= self.max {
+            active = self
+                .available
+                .wait(active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Permit {
+            pool: Arc::clone(self),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<Permit> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active >= self.max {
+            return None;
+        }
+        *active += 1;
+        Some(Permit {
+            pool: Arc::clone(self),
+        })
+    }
+}
 
 use crate::interface::EntryService;
 
@@ -45,6 +101,17 @@ fn dispatch(service: &EntryService, request: Request) -> Result<Response, Servic
     Ok(match request {
         Request::ApiVersion => Response::ApiVersion(SOCKET_API_VERSION),
         Request::Snapshot => Response::Snapshot(Box::new(service.snapshot())),
+        Request::WorkspaceState { since, entry_limit } => {
+            match service.workspace_state(since, entry_limit)? {
+                Some(state) => Response::WorkspaceState(Box::new(state)),
+                None => Response::Unchanged(since.unwrap_or(1)),
+            }
+        }
+        Request::ListEntries {
+            search,
+            offset,
+            limit,
+        } => Response::EntriesPage(service.list_entries(search.as_deref(), offset, limit)),
         Request::SubscribeChanged => Response::Subscribed,
         Request::Add {
             project_id,
@@ -205,22 +272,39 @@ fn dispatch(service: &EntryService, request: Request) -> Result<Response, Servic
     })
 }
 
-fn handle_conn(mut stream: ConnStream, service: Arc<EntryService>) {
+fn handle_conn(
+    mut stream: ConnStream,
+    service: Arc<EntryService>,
+    request_permit: Permit,
+    subscriber_pool: Arc<PermitPool>,
+) {
     set_read_timeout(&stream, Some(timetrack_proto::CALL_TIMEOUT));
     let first = match read_frame(&mut stream) {
         Ok(Some(Frame::Request(request))) => request,
         _ => return,
     };
     if first == Request::SubscribeChanged {
+        let Some(_sub_permit) = subscriber_pool.try_acquire() else {
+            let _ = write_frame(
+                &mut stream,
+                &Frame::Reply(Err(ServiceError::Other(
+                    "too many active subscribers".into(),
+                ))),
+            );
+            return;
+        };
         let rx = service.subscribe_changed();
         if write_frame(&mut stream, &Frame::Reply(Ok(Response::Subscribed))).is_err() {
             return;
         }
+        // Release the request-worker slot now that this connection is a
+        // long-lived subscriber bounded by `subscriber_pool`.
+        drop(request_permit);
         set_read_timeout(&stream, None);
         // One Changed frame per notification until the write fails
         // (the subscriber left) or the service drops the sender side.
-        while rx.recv().is_ok() {
-            if write_frame(&mut stream, &Frame::Changed).is_err() {
+        while let Ok(rev) = rx.recv() {
+            if write_frame(&mut stream, &Frame::Changed(rev)).is_err() {
                 return;
             }
         }
@@ -230,35 +314,60 @@ fn handle_conn(mut stream: ConnStream, service: Arc<EntryService>) {
     let _ = write_frame(&mut stream, &reply);
 }
 
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("timetrack.sock"));
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
 /// Bind the default service socket and serve it on background threads.
-/// Dual-serves beside D-Bus; see the module docs for ownership rules.
+/// See the module docs for single-instance lock ownership rules.
 pub fn serve(service: Arc<EntryService>) -> anyhow::Result<ServeOutcome> {
     serve_at(service, socket_path())
 }
 
-/// [`serve`] at an explicit path (test rigs name their own, beside
-/// their private bus, so no test can reach a real service).
+/// [`serve`] at an explicit path (test rigs name their own so no test can
+/// reach a real user service).
 pub fn serve_at(service: Arc<EntryService>, path: PathBuf) -> anyhow::Result<ServeOutcome> {
-    if SocketClient::new(path.clone()).probe() {
-        return Ok(ServeOutcome::AlreadyRunning);
-    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    // Nobody answered: a leftover socket file is stale by definition
-    // here (on Windows the path is only a pipe *name*, so this is a
-    // no-op there and the bind itself refuses a live owner).
+    let lock_path = lock_path_for(&path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(ServeOutcome::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    // We exclusively hold the lock: a leftover socket file is stale by
+    // definition here (on Windows the path is only a pipe *name*, so
+    // this is a no-op there and the bind itself refuses a live owner).
     #[cfg(unix)]
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
     let listener = Listener::bind(&path)?;
+    let request_pool = PermitPool::new(MAX_CONCURRENT_REQUESTS);
+    let subscriber_pool = PermitPool::new(MAX_SUBSCRIBERS);
     std::thread::spawn(move || {
+        let _lock = lock_file;
         loop {
+            let permit = request_pool.acquire();
             match listener.accept() {
                 Ok(stream) => {
                     let service = Arc::clone(&service);
-                    std::thread::spawn(move || handle_conn(stream, service));
+                    let subscriber_pool = Arc::clone(&subscriber_pool);
+                    std::thread::spawn(move || {
+                        handle_conn(stream, service, permit, subscriber_pool);
+                    });
                 }
                 Err(e) => eprintln!("timetrack-service: socket accept failed ({e})"),
             }
@@ -296,8 +405,9 @@ mod tests {
         let project = snap.projects[0].id.clone();
 
         // Subscribe first, then mutate over a separate call connection:
-        // the subscription must see the change.
+        // the subscription must see the change, carrying the new revision.
         let changed = svc.subscribe_changed();
+        let stream = client.subscribe_changed_channel().unwrap();
         let entry = client
             .call(Request::QuickAdd {
                 project_id: project,
@@ -307,14 +417,21 @@ mod tests {
             .entry()
             .unwrap();
         assert_eq!(entry.duration_ms(), 900_000);
+        let rev = changed
+            .try_recv()
+            .expect("a socket mutation notifies subscribers");
+        assert!(rev > snap.revision);
         assert_eq!(
-            changed.try_recv(),
-            Ok(()),
-            "a socket mutation notifies subscribers"
+            stream
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            rev,
+            "the wire Changed frame carries the matching revision"
         );
 
         let snap = client.call(Request::Snapshot).unwrap().snapshot().unwrap();
         assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.revision, rev);
         assert_eq!(snap.week.total_ms, 900_000);
 
         // A second service over the same socket is a second copy.
@@ -530,7 +647,7 @@ mod tests {
             .source()
             .unwrap();
         assert_eq!(src.label, "a.ics");
-        assert_eq!(changed.try_recv(), Ok(()));
+        let r1 = changed.try_recv().expect("a registration notifies");
         let second = client
             .call(Request::AddSource {
                 kind: "ics_file".into(),
@@ -541,7 +658,8 @@ mod tests {
             .unwrap()
             .source()
             .unwrap();
-        assert_eq!(changed.try_recv(), Ok(()));
+        let r2 = changed.try_recv().expect("second registration notifies");
+        assert!(r2 > r1);
 
         let updated = client
             .call(Request::UpdateSource {
@@ -555,7 +673,8 @@ mod tests {
             .source()
             .unwrap();
         assert_eq!(updated.label, "A");
-        assert_eq!(changed.try_recv(), Ok(()), "an edit notifies");
+        let r3 = changed.try_recv().expect("an edit notifies");
+        assert!(r3 > r2);
 
         let err = client
             .call(Request::UpdateSource {
@@ -580,7 +699,8 @@ mod tests {
             .unwrap()
             .unit()
             .unwrap();
-        assert_eq!(changed.try_recv(), Ok(()), "a removal notifies");
+        let r4 = changed.try_recv().expect("a removal notifies");
+        assert!(r4 > r3);
         let listed = client
             .call(Request::ListSources)
             .unwrap()
@@ -622,5 +742,128 @@ mod tests {
             ServeOutcome::AlreadyRunning => panic!("an unanswered file is stale, not owned"),
         }
         assert!(SocketClient::new(path).probe());
+    }
+
+    #[test]
+    fn concurrent_serve_at_allows_only_one_owner() {
+        let (svc, dir) = service_at("concurrent");
+        let path = dir.join("s.sock");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let svc = Arc::clone(&svc);
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    matches!(serve_at(svc, path).unwrap(), ServeOutcome::Listening(_))
+                })
+            })
+            .collect();
+        let outcomes: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let listening = outcomes.iter().filter(|&&won| won).count();
+        let already_running = outcomes.iter().filter(|&&won| !won).count();
+        assert_eq!(listening, 1, "exactly one caller may win the lock");
+        assert_eq!(
+            already_running, 7,
+            "the other 7 callers must report AlreadyRunning"
+        );
+        let snap = SocketClient::new(path)
+            .call(Request::Snapshot)
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        assert_eq!(snap.projects.len(), 1);
+    }
+
+    #[test]
+    fn permit_pool_bounds_and_releases_slots() {
+        let pool = PermitPool::new(2);
+        let p1 = pool.try_acquire().unwrap();
+        let p2 = pool.try_acquire().unwrap();
+        assert!(pool.try_acquire().is_none(), "cap must reject 3rd");
+        drop(p1);
+        let p3 = pool.try_acquire().unwrap();
+        drop((p2, p3));
+        assert!(pool.try_acquire().is_some());
+    }
+
+    #[test]
+    fn workspace_state_and_list_entries_round_trip_over_socket() {
+        let (svc, dir) = service_at("ws-list");
+        let path = dir.join("s.sock");
+        let _ = serve_at(Arc::clone(&svc), path.clone()).unwrap();
+        let client = SocketClient::new(path);
+
+        let initial = client
+            .call(Request::WorkspaceState {
+                since: None,
+                entry_limit: None,
+            })
+            .unwrap()
+            .workspace_state()
+            .unwrap()
+            .expect("since=None returns full state");
+        let rev = initial.snapshot.revision;
+
+        // Matching revision returns Response::Unchanged(rev).
+        let reply = client
+            .call(Request::WorkspaceState {
+                since: Some(rev),
+                entry_limit: None,
+            })
+            .unwrap();
+        assert_eq!(reply, Response::Unchanged(rev));
+
+        let project_id = initial.snapshot.projects[0].id.clone();
+        client
+            .call(Request::Add {
+                project_id: project_id.clone(),
+                description: "needle first".into(),
+                started_at: 10_000,
+                ended_at: 20_000,
+            })
+            .unwrap();
+        client
+            .call(Request::Add {
+                project_id: project_id.clone(),
+                description: "other item".into(),
+                started_at: 30_000,
+                ended_at: 40_000,
+            })
+            .unwrap();
+        client
+            .call(Request::Add {
+                project_id,
+                description: "NEEDLE second".into(),
+                started_at: 50_000,
+                ended_at: 60_000,
+            })
+            .unwrap();
+
+        let updated = client
+            .call(Request::WorkspaceState {
+                since: Some(rev),
+                entry_limit: None,
+            })
+            .unwrap()
+            .workspace_state()
+            .unwrap()
+            .expect("stale revision returns fresh state");
+        assert!(updated.snapshot.revision > rev);
+        assert_eq!(updated.snapshot.total_entries, 3);
+
+        let page = client
+            .call(Request::ListEntries {
+                search: Some("needle".into()),
+                offset: 1,
+                limit: 1,
+            })
+            .unwrap()
+            .entries_page()
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].description, "needle first");
     }
 }

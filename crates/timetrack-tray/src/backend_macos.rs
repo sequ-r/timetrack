@@ -15,7 +15,7 @@
 //! `muda`), while this module drives the `NSApplication` event loop
 //! directly via `objc2` / `objc2-app-kit` / `objc2-foundation`. The
 //! menu-id wire format, the menu structure, and the generated icon bytes
-//! are shared with `backend_windows` — one stack, one set of rows — while
+//! live in [`crate::tray_icon_common`] — one stack, one set of rows — while
 //! this module adds only what macOS owns: the title text, the `flock`
 //! single-instance claim (identical for raw binaries and future bundles,
 //! since the lock path never depends on the executable's location), and
@@ -30,31 +30,24 @@
 //! [`dispatch`]: crate::actions::dispatch
 
 #[cfg(target_os = "macos")]
-use crate::backend_windows::{ICON_PX, icon_rgba};
-#[cfg(any(target_os = "macos", test))]
-use crate::backend_windows::{WinMenuItem, build_window_menu, decode_action, parse_keep_id};
-#[cfg(test)]
-use crate::backend_windows::{encode_action, keep_id};
-#[cfg(target_os = "macos")]
 use crate::menu::MenuModel;
 #[cfg(target_os = "macos")]
 use crate::state::{NeutralStatus, presentation};
 use crate::state::{TooltipState, Unwell};
 #[cfg(any(target_os = "macos", test))]
+use crate::tray_icon_common::build_native_menu;
+#[cfg(target_os = "macos")]
+use crate::tray_icon_common::{ICON_PX, build_muda_menu, drain_menu_events, icon_rgba};
+#[cfg(test)]
+use crate::tray_icon_common::{
+    NativeMenuItem, decode_action, encode_action, keep_id, parse_keep_id,
+};
+#[cfg(any(target_os = "macos", test))]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex};
 
-/// The fallback snapshot cadence, in seconds: the same 60 s tick as the
-/// Linux poll loop and the Windows worker. Freshness normally arrives as a
-/// `Changed` announcement the moment a mutation persists; this only covers
-/// a missed signal and noticing that the service has gone away.
-pub const POLL_SECS: u64 = 60;
-
-/// Maximum wait before the UI event loop re-checks sticky action errors
-/// even when neither AppKit input nor a worker publish arrived, in
-/// milliseconds.
-pub const UI_TICK_MS: u32 = crate::backend_windows::UI_TICK_MS;
+pub use crate::tray_icon_common::{POLL_SECS, UI_TICK_MS};
 
 /// The menu-bar title: this ISO week's total in the core's compact form
 /// (`1h 30m`), the same spelling as the menu rows beside it.
@@ -253,23 +246,6 @@ impl Drop for MacNotifier {
     }
 }
 
-/// Drain every pending menu click produced by `muda` on the main thread.
-#[cfg(target_os = "macos")]
-fn drain_menu_events(ctx: &crate::actions::DispatchContext) {
-    use crate::actions::dispatch;
-    use tray_icon::menu::MenuEvent;
-    while let Ok(event) = MenuEvent::receiver().try_recv() {
-        let id = event.id.as_ref();
-        if let Some(action) = decode_action(id) {
-            dispatch(action, ctx);
-        } else if let Some(entry_id) = parse_keep_id(id) {
-            println!("timetrack-tray: delete of {entry_id} cancelled");
-        } else {
-            eprintln!("timetrack-tray: ignoring unknown menu id");
-        }
-    }
-}
-
 /// Apply the latest worker snapshot if one arrived, and report whether the
 /// worker channel disconnected.
 #[cfg(target_os = "macos")]
@@ -292,7 +268,7 @@ fn drain_updates(
         }
     }
     if let Some(published) = latest {
-        match build_native_menu(&build_window_menu(
+        match build_muda_menu(&build_native_menu(
             &published.menu,
             &crate::lock(last_quick_add),
         )) {
@@ -369,7 +345,7 @@ pub fn run() -> anyhow::Result<()> {
     let title = status_title(&summary, None);
     let icon = Icon::from_rgba(icon_rgba(status), ICON_PX, ICON_PX)
         .map_err(|e| anyhow::anyhow!("could not build the tray icon: {e}"))?;
-    let menu = build_native_menu(&build_window_menu(&MenuModel::default(), &HashMap::new()))?;
+    let menu = build_muda_menu(&build_native_menu(&MenuModel::default(), &HashMap::new()))?;
     let tray = TrayIconBuilder::new()
         .with_id(crate::TRAY_NAME)
         .with_tooltip(description)
@@ -390,12 +366,7 @@ pub fn run() -> anyhow::Result<()> {
     let worker_shutdown = shutdown.clone();
     let worker_slot = client_slot.clone();
     std::thread::spawn(move || {
-        async_io::block_on(poll_worker(
-            notifier,
-            worker_undo,
-            worker_shutdown,
-            worker_slot,
-        ));
+        poll_worker(notifier, worker_undo, worker_shutdown, worker_slot);
     });
 
     // The last publish applied, plus the last item state pushed: the icon,
@@ -491,51 +462,6 @@ fn push_status(
     tray.set_title(Some(title));
 }
 
-/// Turn a [`build_window_menu`] model into a live native menu. Every action
-/// row carries its shared menu id; submenus only group.
-#[cfg(target_os = "macos")]
-fn build_native_menu(items: &[WinMenuItem]) -> anyhow::Result<tray_icon::menu::Menu> {
-    use tray_icon::menu::{Menu, MenuItem, Submenu};
-    let menu = Menu::new();
-    append_items(&menu, items).map_err(|e| anyhow::anyhow!("could not build the menu: {e}"))?;
-    return Ok(menu);
-
-    fn append_items(parent: &Menu, items: &[WinMenuItem]) -> Result<(), tray_icon::menu::Error> {
-        for item in items {
-            match item {
-                WinMenuItem::Action { id, label, enabled } => {
-                    parent.append(&MenuItem::with_id(id.clone(), label, *enabled, None))?;
-                }
-                WinMenuItem::Submenu { label, items } => {
-                    let submenu = Submenu::new(label, true);
-                    append_submenu(&submenu, items)?;
-                    parent.append(&submenu)?;
-                }
-            }
-        }
-        return Ok(());
-
-        fn append_submenu(
-            parent: &Submenu,
-            items: &[WinMenuItem],
-        ) -> Result<(), tray_icon::menu::Error> {
-            for item in items {
-                match item {
-                    WinMenuItem::Action { id, label, enabled } => {
-                        parent.append(&MenuItem::with_id(id.clone(), label, *enabled, None))?;
-                    }
-                    WinMenuItem::Submenu { label, items } => {
-                        let submenu = Submenu::new(label, true);
-                        append_submenu(&submenu, items)?;
-                        parent.append(&submenu)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
 /// The poll worker: the Linux `run` loop's twin. It (re)connects
 /// anonymously, publishes the live client in the shared slot for the menu
 /// workers, snapshots, and sends a [`Published`] only when the menu, the
@@ -543,7 +469,7 @@ fn build_native_menu(items: &[WinMenuItem]) -> anyhow::Result<tray_icon::menu::M
 /// Failures sort by `ClientError` variant, never by message text; a dead
 /// connection is dropped so the next tick reconnects from scratch.
 #[cfg(target_os = "macos")]
-async fn poll_worker(
+fn poll_worker(
     notifier: MacNotifier,
     last_quick_add: Arc<Mutex<HashMap<String, String>>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -576,7 +502,7 @@ async fn poll_worker(
         // absent one just fails here, before any method call.
         let client = match shared_client(&client_slot) {
             Some(c) => c,
-            None => match Client::connect().await {
+            None => match Client::connect() {
                 Ok(c) => {
                     set_shared_client(&client_slot, Some(c.clone()));
                     c
@@ -597,17 +523,17 @@ async fn poll_worker(
                             break;
                         }
                     }
-                    async_io::Timer::after(POLL).await;
+                    std::thread::sleep(POLL);
                     continue;
                 }
             },
         };
 
-        if changed.is_none() {
-            changed = client.changed_stream().await.ok();
+        let version = client.verify_version();
+        if version.is_ok() && changed.is_none() {
+            changed = client.changed_stream().ok();
         }
-
-        let result = client.snapshot().await;
+        let result = version.and_then(|()| client.snapshot());
         let state = conn_state(&result);
         if last_state != Some(state) {
             last_state = Some(state);
@@ -706,7 +632,7 @@ async fn poll_worker(
             }
             let slice = Duration::from_millis(100);
             match changed.as_mut() {
-                Some(stream) => match stream.wait_timeout(slice).await {
+                Some(stream) => match stream.wait_timeout(slice) {
                     ChangedWait::Changed => break,
                     ChangedWait::Ended => {
                         changed = None;
@@ -715,7 +641,7 @@ async fn poll_worker(
                     ChangedWait::TimedOut => {}
                 },
                 None => {
-                    async_io::Timer::after(slice).await;
+                    std::thread::sleep(slice);
                 }
             }
         }
@@ -772,12 +698,12 @@ mod tests {
         snapshot
     }
 
-    fn submenu_labels(items: &[WinMenuItem]) -> Vec<String> {
+    fn submenu_labels(items: &[NativeMenuItem]) -> Vec<String> {
         items
             .iter()
             .map(|item| match item {
-                WinMenuItem::Action { label, .. } => label.clone(),
-                WinMenuItem::Submenu { label, .. } => label.clone(),
+                NativeMenuItem::Action { label, .. } => label.clone(),
+                NativeMenuItem::Submenu { label, .. } => label.clone(),
             })
             .collect()
     }
@@ -839,9 +765,9 @@ mod tests {
     #[test]
     fn poll_cadence_matches_the_linux_loop() {
         // The worker is the Linux loop's twin: the same 60 s fallback,
-        // pinned against drift from the Windows twin too.
+        // pinned to the shared tray_icon_common constant.
         assert_eq!(POLL_SECS, 60);
-        assert_eq!(POLL_SECS, crate::backend_windows::POLL_SECS);
+        assert_eq!(POLL_SECS, crate::tray_icon_common::POLL_SECS);
     }
 
     #[test]
@@ -884,10 +810,10 @@ mod tests {
         let mut snapshot = snapshot_with(vec![project("p1", "Work", false)], &[("p1", 3_600_000)]);
         snapshot.entries = vec![entry("e1", "p1", 900_000)];
         let model = build_menu_model(&snapshot);
-        let items = build_window_menu(&model, &HashMap::new());
+        let items = build_native_menu(&model, &HashMap::new());
         // The project submenu, then Open and Quit.
         assert_eq!(items.len(), 3);
-        let WinMenuItem::Submenu { label, items } = &items[0] else {
+        let NativeMenuItem::Submenu { label, items } = &items[0] else {
             panic!("first row is the project submenu: {:?}", items[0]);
         };
         assert_eq!(label, "Work");
@@ -906,25 +832,25 @@ mod tests {
         // No quick-add this session: undo stays disabled.
         assert!(matches!(
             &items[5],
-            WinMenuItem::Action { enabled: false, .. }
+            NativeMenuItem::Action { enabled: false, .. }
         ));
         // The confirm pair states exactly what would go, and both ids
         // route: confirm through dispatch, cancel through the keep log.
-        let WinMenuItem::Submenu { items: confirm, .. } = &items[6] else {
+        let NativeMenuItem::Submenu { items: confirm, .. } = &items[6] else {
             panic!("delete row is a submenu: {:?}", items[6]);
         };
         assert_eq!(
             submenu_labels(confirm),
             vec!["Delete 15m from Work", "Keep it"]
         );
-        let WinMenuItem::Action { id, .. } = &confirm[0] else {
+        let NativeMenuItem::Action { id, .. } = &confirm[0] else {
             panic!("confirm row is an action: {:?}", confirm[0]);
         };
         assert!(matches!(
             decode_action(id),
             Some(TrayAction::DeleteEntry { .. })
         ));
-        let WinMenuItem::Action { id, .. } = &confirm[1] else {
+        let NativeMenuItem::Action { id, .. } = &confirm[1] else {
             panic!("cancel row is an action: {:?}", confirm[1]);
         };
         assert_eq!(parse_keep_id(id), Some("e1"));
@@ -937,10 +863,10 @@ mod tests {
             .collect();
         let model = build_menu_model(&snapshot_with(projects, &[]));
         assert_eq!(model.overflow.len(), 2);
-        let items = build_window_menu(&model, &HashMap::new());
+        let items = build_native_menu(&model, &HashMap::new());
         // Visible projects, then the overflow submenu, then Open and Quit.
         assert_eq!(items.len(), MAX_PROJECTS + 3);
-        let WinMenuItem::Submenu { label, items } = &items[MAX_PROJECTS] else {
+        let NativeMenuItem::Submenu { label, items } = &items[MAX_PROJECTS] else {
             panic!("overflow groups under one submenu");
         };
         assert_eq!(label, "More projects");
@@ -964,8 +890,8 @@ mod tests {
     }
 
     #[test]
-    fn ui_tick_matches_windows() {
-        assert_eq!(UI_TICK_MS, crate::backend_windows::UI_TICK_MS);
+    fn ui_tick_matches_common() {
+        assert_eq!(UI_TICK_MS, crate::tray_icon_common::UI_TICK_MS);
         const {
             assert!(UI_TICK_MS > 0);
         }

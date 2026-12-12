@@ -75,7 +75,9 @@ pub use rules::{
     resolve_id_prefix, resolve_project_id, resolve_source_id, set_archived, set_project, set_text,
     set_times, split_entry, update_project,
 };
-pub use storage::{JOURNAL_CHECKPOINT_BYTES, Journal, JsonStore, StorageError, StorageResult};
+#[cfg(any(test, feature = "test-support"))]
+pub use storage::JOURNAL_CHECKPOINT_BYTES;
+pub use storage::{Journal, JsonStore, StorageError, StorageResult};
 pub use tz::{Tz, TzError};
 
 /// A single-line display copy of stored free text (#101).

@@ -270,6 +270,9 @@ pub struct SyncConflictView {
     pub restored_at: Option<i64>,
 }
 
+/// Default maximum number of entries returned in a bounded [`Snapshot`].
+pub const DEFAULT_SNAPSHOT_ENTRIES: usize = 200;
+
 /// Totals for one period, mirroring `timetrack_core::aggregate::Totals`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TotalsView {
@@ -318,6 +321,30 @@ pub struct Snapshot {
     /// here) or the fixed `local_offset_ms`.
     #[serde(default)]
     pub tz: String,
+    /// Persisted monotonic store revision when this snapshot was built.
+    #[serde(default)]
+    pub revision: u64,
+    /// Total number of entries in the store (may exceed `entries.len()`
+    /// when a snapshot is bounded).
+    #[serde(default)]
+    pub total_entries: usize,
+}
+
+/// One paged/filtered entry listing returned by `ListEntries`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntriesPage {
+    pub entries: Vec<EntryView>,
+    pub total: usize,
+}
+
+/// Composite GUI workspace refresh payload returned by `WorkspaceState`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStateView {
+    pub snapshot: Snapshot,
+    pub sources: Vec<SourceView>,
+    pub suggestions: Vec<SuggestionView>,
+    pub sync_status: Option<SyncStatusView>,
+    pub sync_conflicts: Vec<SyncConflictView>,
 }
 
 impl Snapshot {
@@ -409,9 +436,7 @@ pub enum ClientError {
     /// Nothing listens on the service socket: the service is not running.
     #[error("the timetrack service is not running")]
     NoService,
-    /// The client and the service are different versions. Kept variant
-    /// for the GUI/tray skew surfaces built around it; the socket
-    /// transport reports skew as transport failures today.
+    /// The client and the service are different versions.
     #[error(
         "service spoke an unknown interface or method ({name}); client and service are different versions"
     )]
@@ -439,45 +464,54 @@ pub fn no_service_hint() -> String {
 /// happened (a launcher quick-add, a tray that cannot appear), so a
 /// missing notification daemon must surface as an error the caller can
 /// log and drop — never as a reason to undo or fail the work itself.
-/// Shared here, with the other client-facing bus helpers, so the CLI and
+/// Shared here, with the other client-facing helpers, so the CLI and
 /// the tray speak to the notification server one way (#105).
-pub async fn desktop_notify(summary: &str, body: &str) -> Result<(), ClientError> {
-    // Not `ClientError::from_bus`: that mapping reads `ServiceUnknown`
-    // as "the timetrack service is not running", which here would blame
-    // the wrong service — it is the notification daemon that is absent.
-    let unavailable =
-        |e: zbus::Error| ClientError::Transport(format!("notification server unavailable: {e}"));
-    let conn = zbus::connection::Builder::session()
-        .build()
-        .await
-        .map_err(unavailable)?;
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-    )
-    .await
-    .map_err(unavailable)?;
-    let hints: std::collections::HashMap<String, zbus::Variant<'_>> =
-        std::collections::HashMap::new();
-    proxy
-        .call_method(
-            "Notify",
-            &(
-                "TimeTrack",
-                0u32,
-                "org.sequ.timetrack",
-                summary,
-                body,
-                Vec::<String>::new(),
-                hints,
-                -1i32,
-            ),
+#[cfg(all(target_os = "linux", feature = "desktop-notify"))]
+pub fn desktop_notify(summary: &str, body: &str) -> Result<(), ClientError> {
+    async_io::block_on(async {
+        let unavailable = |e: zbus::Error| {
+            ClientError::Transport(format!("notification server unavailable: {e}"))
+        };
+        let conn = zbus::connection::Builder::session()
+            .build()
+            .await
+            .map_err(unavailable)?;
+        let proxy = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
         )
         .await
         .map_err(unavailable)?;
-    Ok(())
+        let hints: std::collections::HashMap<String, zbus::Variant<'_>> =
+            std::collections::HashMap::new();
+        proxy
+            .call_method(
+                "Notify",
+                &(
+                    "TimeTrack",
+                    0u32,
+                    "org.sequ.timetrack",
+                    summary,
+                    body,
+                    Vec::<String>::new(),
+                    hints,
+                    -1i32,
+                ),
+            )
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    })
+}
+
+/// Non-Linux / feature-disabled stub for desktop notifications.
+#[cfg(not(all(target_os = "linux", feature = "desktop-notify")))]
+pub fn desktop_notify(_summary: &str, _body: &str) -> Result<(), ClientError> {
+    Err(ClientError::Transport(
+        "desktop notifications are only supported on Linux".into(),
+    ))
 }
 
 /// The version-skew guidance, shared by the GUI footer and the tray
@@ -515,56 +549,26 @@ pub enum ChangedWait {
 /// refresh — because the snapshot fetched after any signal is the
 /// service's current state either way.
 pub struct ChangedStream {
-    inner: ChangedInner,
-}
-
-enum ChangedInner {
-    #[cfg(unix)]
-    Socket(async_io::Async<std::os::unix::net::UnixStream>),
-    #[cfg(not(unix))]
-    SocketChannel(std::sync::mpsc::Receiver<()>),
+    rx: std::sync::mpsc::Receiver<u64>,
 }
 
 impl ChangedStream {
-    /// The next `Changed`, or `None` when the stream has ended.
-    pub async fn next(&mut self) -> Option<()> {
-        match &mut self.inner {
-            #[cfg(unix)]
-            ChangedInner::Socket(stream) => loop {
-                match socket::read_frame_async(stream).await {
-                    Ok(Some(socket::Frame::Changed)) => return Some(()),
-                    Ok(Some(_)) => continue,
-                    _ => return None,
-                }
-            },
-            #[cfg(not(unix))]
-            ChangedInner::SocketChannel(rx) => loop {
-                match rx.try_recv() {
-                    Ok(()) => return Some(()),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        async_io::Timer::after(Duration::from_millis(25)).await;
-                    }
-                }
-            },
+    /// Wait at most `bound` for the next `Changed`.
+    pub fn wait_timeout(&mut self, bound: Duration) -> ChangedWait {
+        match self.rx.recv_timeout(bound) {
+            Ok(_) => ChangedWait::Changed,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ChangedWait::TimedOut,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ChangedWait::Ended,
         }
     }
+}
 
-    /// Wait at most `bound` for the next `Changed`.
-    pub async fn wait_timeout(&mut self, bound: Duration) -> ChangedWait {
-        futures_lite::future::race(
-            async {
-                match self.next().await {
-                    Some(()) => ChangedWait::Changed,
-                    None => ChangedWait::Ended,
-                }
-            },
-            async {
-                async_io::Timer::after(bound).await;
-                ChangedWait::TimedOut
-            },
-        )
-        .await
+impl Iterator for ChangedStream {
+    type Item = u64;
+
+    /// The next `Changed` revision, or `None` when the stream has ended.
+    fn next(&mut self) -> Option<u64> {
+        self.rx.recv().ok()
     }
 }
 
@@ -573,44 +577,59 @@ impl Client {
     ///
     /// This proves nothing yet — a socket client is just a path, so a
     /// missing service surfaces at the first method call as
-    /// `NoService`, the same contract the bus client had. Every call
-    /// carries [`CALL_TIMEOUT`], so a wedged service becomes an error,
-    /// never a hang (issue #43).
-    pub async fn connect() -> Result<Self, ClientError> {
+    /// `NoService`. Every call carries [`CALL_TIMEOUT`], so a wedged
+    /// service becomes an error, never a hang (issue #43).
+    pub fn connect() -> Result<Self, ClientError> {
         Ok(Client {
             socket: SocketClient::at_default_path(),
         })
+    }
+
+    /// Verify that the listening service speaks [`socket::SOCKET_API_VERSION`].
+    pub fn verify_version(&self) -> Result<(), ClientError> {
+        self.socket.verify_version()
     }
 
     fn call(&self, request: SocketRequest) -> Result<SocketResponse, ClientError> {
         self.socket.call(request)
     }
 
-    pub async fn snapshot(&self) -> Result<Snapshot, ClientError> {
+    pub fn snapshot(&self) -> Result<Snapshot, ClientError> {
         self.call(SocketRequest::Snapshot)?.snapshot()
     }
 
+    pub fn workspace_state(
+        &self,
+        since: Option<u64>,
+        entry_limit: Option<usize>,
+    ) -> Result<Option<WorkspaceStateView>, ClientError> {
+        self.call(SocketRequest::WorkspaceState { since, entry_limit })?
+            .workspace_state()
+    }
+
+    pub fn list_entries(
+        &self,
+        search: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<EntriesPage, ClientError> {
+        self.call(SocketRequest::ListEntries {
+            search: search.map(str::to_string),
+            offset,
+            limit,
+        })?
+        .entries_page()
+    }
+
     /// Subscribe to the service's `Changed` announcements (#103).
-    pub async fn changed_stream(&self) -> Result<ChangedStream, ClientError> {
-        #[cfg(unix)]
-        {
-            let stream = self.socket.subscribe_changed().await?;
-            Ok(ChangedStream {
-                inner: ChangedInner::Socket(stream),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let rx = self.socket.subscribe_changed_channel()?;
-            Ok(ChangedStream {
-                inner: ChangedInner::SocketChannel(rx),
-            })
-        }
+    pub fn changed_stream(&self) -> Result<ChangedStream, ClientError> {
+        let rx = self.socket.subscribe_changed_channel()?;
+        Ok(ChangedStream { rx })
     }
 
     // --- the four v1 entry methods (REQUIREMENTS §5) ---
 
-    pub async fn add(
+    pub fn add(
         &self,
         project_id: &str,
         description: &str,
@@ -626,7 +645,7 @@ impl Client {
         .entry()
     }
 
-    pub async fn add_duration(
+    pub fn add_duration(
         &self,
         project_id: &str,
         description: &str,
@@ -640,7 +659,7 @@ impl Client {
         .entry()
     }
 
-    pub async fn add_duration_ending(
+    pub fn add_duration_ending(
         &self,
         project_id: &str,
         description: &str,
@@ -656,11 +675,7 @@ impl Client {
         .entry()
     }
 
-    pub async fn quick_add(
-        &self,
-        project_id: &str,
-        duration_ms: i64,
-    ) -> Result<EntryView, ClientError> {
+    pub fn quick_add(&self, project_id: &str, duration_ms: i64) -> Result<EntryView, ClientError> {
         self.call(SocketRequest::QuickAdd {
             project_id: project_id.into(),
             duration_ms,
@@ -670,7 +685,7 @@ impl Client {
 
     // --- editing ---
 
-    pub async fn set_times(
+    pub fn set_times(
         &self,
         id: &str,
         started_at: i64,
@@ -684,7 +699,7 @@ impl Client {
         .entry()
     }
 
-    pub async fn set_text(&self, id: &str, description: &str) -> Result<EntryView, ClientError> {
+    pub fn set_text(&self, id: &str, description: &str) -> Result<EntryView, ClientError> {
         self.call(SocketRequest::SetText {
             id: id.into(),
             description: description.into(),
@@ -692,7 +707,7 @@ impl Client {
         .entry()
     }
 
-    pub async fn set_project(&self, id: &str, project_id: &str) -> Result<EntryView, ClientError> {
+    pub fn set_project(&self, id: &str, project_id: &str) -> Result<EntryView, ClientError> {
         self.call(SocketRequest::SetProject {
             id: id.into(),
             project_id: project_id.into(),
@@ -700,17 +715,17 @@ impl Client {
         .entry()
     }
 
-    pub async fn undo_quick_add(&self, id: &str) -> Result<(), ClientError> {
+    pub fn undo_quick_add(&self, id: &str) -> Result<(), ClientError> {
         self.call(SocketRequest::UndoQuickAdd { id: id.into() })?
             .unit()
     }
 
-    pub async fn delete_entry(&self, id: &str) -> Result<(), ClientError> {
+    pub fn delete_entry(&self, id: &str) -> Result<(), ClientError> {
         self.call(SocketRequest::DeleteEntry { id: id.into() })?
             .unit()
     }
 
-    pub async fn split(&self, id: &str, at_ms: i64) -> Result<(EntryView, EntryView), ClientError> {
+    pub fn split(&self, id: &str, at_ms: i64) -> Result<(EntryView, EntryView), ClientError> {
         self.call(SocketRequest::Split {
             id: id.into(),
             at_ms,
@@ -718,21 +733,21 @@ impl Client {
         .entry_pair()
     }
 
-    pub async fn merge(&self, ids: &[String]) -> Result<EntryView, ClientError> {
+    pub fn merge(&self, ids: &[String]) -> Result<EntryView, ClientError> {
         self.call(SocketRequest::Merge { ids: ids.to_vec() })?
             .entry()
     }
 
     // --- projects ---
 
-    pub async fn add_project(&self, name: &str) -> Result<ProjectView, ClientError> {
+    pub fn add_project(&self, name: &str) -> Result<ProjectView, ClientError> {
         self.call(SocketRequest::AddProject { name: name.into() })?
             .project()
     }
 
     /// Rename and/or recolour a project. Empty `name` keeps the current
     /// name; `colour` -1 keeps, -2 clears (the service's sentinels).
-    pub async fn update_project(
+    pub fn update_project(
         &self,
         id: &str,
         name: &str,
@@ -746,7 +761,7 @@ impl Client {
         .project()
     }
 
-    pub async fn set_archived(&self, id: &str, archived: bool) -> Result<ProjectView, ClientError> {
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<ProjectView, ClientError> {
         self.call(SocketRequest::SetArchived {
             id: id.into(),
             archived,
@@ -754,21 +769,21 @@ impl Client {
         .project()
     }
 
-    pub async fn delete_project(&self, id: &str) -> Result<(), ClientError> {
+    pub fn delete_project(&self, id: &str) -> Result<(), ClientError> {
         self.call(SocketRequest::DeleteProject { id: id.into() })?
             .unit()
     }
 
     // --- export ---
 
-    pub async fn export_csv(&self, scope: &str) -> Result<String, ClientError> {
+    pub fn export_csv(&self, scope: &str) -> Result<String, ClientError> {
         self.call(SocketRequest::ExportCsv {
             scope: scope.into(),
         })?
         .csv()
     }
 
-    pub async fn export_csv_at(&self, scope: &str, anchor_ms: i64) -> Result<String, ClientError> {
+    pub fn export_csv_at(&self, scope: &str, anchor_ms: i64) -> Result<String, ClientError> {
         self.call(SocketRequest::ExportCsvAt {
             scope: scope.into(),
             anchor_ms,
@@ -776,14 +791,14 @@ impl Client {
         .csv()
     }
 
-    pub async fn export_csv_range(&self, from_ms: i64, to_ms: i64) -> Result<String, ClientError> {
+    pub fn export_csv_range(&self, from_ms: i64, to_ms: i64) -> Result<String, ClientError> {
         self.call(SocketRequest::ExportCsvRange { from_ms, to_ms })?
             .csv()
     }
 
     // --- external sources (§19) ---
 
-    pub async fn add_source(
+    pub fn add_source(
         &self,
         kind: &str,
         locator: &str,
@@ -799,7 +814,7 @@ impl Client {
         .source()
     }
 
-    pub async fn update_source(
+    pub fn update_source(
         &self,
         id: &str,
         kind: &str,
@@ -817,22 +832,22 @@ impl Client {
         .source()
     }
 
-    pub async fn sources(&self) -> Result<Vec<SourceView>, ClientError> {
+    pub fn sources(&self) -> Result<Vec<SourceView>, ClientError> {
         self.call(SocketRequest::ListSources)?.sources()
     }
 
-    pub async fn refresh_source(&self, id: Option<&str>) -> Result<RefreshView, ClientError> {
+    pub fn refresh_source(&self, id: Option<&str>) -> Result<RefreshView, ClientError> {
         self.call(SocketRequest::RefreshSource {
             id: id.map(str::to_string),
         })?
         .refresh()
     }
 
-    pub async fn suggestions(&self) -> Result<Vec<SuggestionView>, ClientError> {
+    pub fn suggestions(&self) -> Result<Vec<SuggestionView>, ClientError> {
         self.call(SocketRequest::ListSuggestions)?.suggestions()
     }
 
-    pub async fn confirm_suggestion(
+    pub fn confirm_suggestion(
         &self,
         id: &str,
         project_id: Option<&str>,
@@ -844,12 +859,12 @@ impl Client {
         .entry()
     }
 
-    pub async fn dismiss_suggestion(&self, id: &str) -> Result<(), ClientError> {
+    pub fn dismiss_suggestion(&self, id: &str) -> Result<(), ClientError> {
         self.call(SocketRequest::DismissSuggestion { id: id.into() })?
             .unit()
     }
 
-    pub async fn set_source_credential(
+    pub fn set_source_credential(
         &self,
         id: &str,
         username: &str,
@@ -863,12 +878,12 @@ impl Client {
         .source()
     }
 
-    pub async fn remove_source_credential(&self, id: &str) -> Result<SourceView, ClientError> {
+    pub fn remove_source_credential(&self, id: &str) -> Result<SourceView, ClientError> {
         self.call(SocketRequest::RemoveSourceCredential { id: id.into() })?
             .source()
     }
 
-    pub async fn remove_source(&self, id: &str) -> Result<(), ClientError> {
+    pub fn remove_source(&self, id: &str) -> Result<(), ClientError> {
         self.call(SocketRequest::RemoveSource { id: id.into() })?
             .unit()
     }
@@ -877,7 +892,7 @@ impl Client {
     /// principal, or home URL (#150). `source_id` lends a registered
     /// source's stored credential to the discovery; without one the
     /// endpoint's userinfo and the headless env fallback apply.
-    pub async fn discover_caldav(
+    pub fn discover_caldav(
         &self,
         endpoint: &str,
         source_id: Option<&str>,
@@ -889,7 +904,7 @@ impl Client {
         .caldav_collections()
     }
 
-    pub async fn set_note(&self, id: &str, note: Option<&str>) -> Result<EntryView, ClientError> {
+    pub fn set_note(&self, id: &str, note: Option<&str>) -> Result<EntryView, ClientError> {
         self.call(SocketRequest::SetNote {
             id: id.into(),
             note: note.map(str::to_string),
@@ -897,7 +912,7 @@ impl Client {
         .entry()
     }
 
-    pub async fn sync_enable(
+    pub fn sync_enable(
         &self,
         folder: &str,
         pairing_code: Option<&str>,
@@ -909,27 +924,27 @@ impl Client {
         .sync_enable()
     }
 
-    pub async fn sync_status(&self) -> Result<SyncStatusView, ClientError> {
+    pub fn sync_status(&self) -> Result<SyncStatusView, ClientError> {
         self.call(SocketRequest::SyncStatus)?.sync_status()
     }
 
-    pub async fn sync_now(&self) -> Result<SyncNowView, ClientError> {
+    pub fn sync_now(&self) -> Result<SyncNowView, ClientError> {
         self.call(SocketRequest::SyncNow)?.sync_now()
     }
 
-    pub async fn sync_unpair(&self, delete_file: bool) -> Result<(), ClientError> {
+    pub fn sync_unpair(&self, delete_file: bool) -> Result<(), ClientError> {
         self.call(SocketRequest::SyncUnpair { delete_file })?.unit()
     }
 
-    pub async fn sync_show_code(&self) -> Result<String, ClientError> {
+    pub fn sync_show_code(&self) -> Result<String, ClientError> {
         self.call(SocketRequest::SyncShowCode)?.sync_code()
     }
 
-    pub async fn sync_rotate_key(&self) -> Result<String, ClientError> {
+    pub fn sync_rotate_key(&self) -> Result<String, ClientError> {
         self.call(SocketRequest::SyncRotateKey)?.sync_code()
     }
 
-    pub async fn sync_conflicts(
+    pub fn sync_conflicts(
         &self,
         include_restored: bool,
     ) -> Result<Vec<SyncConflictView>, ClientError> {
@@ -937,12 +952,12 @@ impl Client {
             .sync_conflicts()
     }
 
-    pub async fn sync_restore_conflict(&self, id: &str) -> Result<(), ClientError> {
+    pub fn sync_restore_conflict(&self, id: &str) -> Result<(), ClientError> {
         self.call(SocketRequest::SyncRestoreConflict { id: id.into() })?
             .unit()
     }
 
-    pub async fn sync_repair(&self) -> Result<SyncNowView, ClientError> {
+    pub fn sync_repair(&self) -> Result<SyncNowView, ClientError> {
         self.call(SocketRequest::SyncRepair)?.sync_now()
     }
 
@@ -953,13 +968,13 @@ impl Client {
     /// the way: the AppRun script used to be the only thing that ever
     /// started the service, so a bare CLI launch outside it met a dead
     /// store. Gives up with the shared "not running" guidance.
-    pub async fn wait_for_service(timeout: Duration) -> anyhow::Result<Self> {
+    pub fn wait_for_service(timeout: Duration) -> anyhow::Result<Self> {
         let deadline = std::time::Instant::now() + timeout;
         let mut spawned = false;
         loop {
-            let client = Client::connect().await?;
-            match client.snapshot().await {
-                Ok(_) => return Ok(client),
+            let client = Client::connect()?;
+            match client.verify_version() {
+                Ok(()) => return Ok(client),
                 Err(ClientError::NoService) => {
                     if !spawned {
                         socket::try_spawn_service();
@@ -971,10 +986,7 @@ impl Client {
             if std::time::Instant::now() >= deadline {
                 anyhow::bail!("{}", no_service_hint());
             }
-            // `async_io::Timer`, not a tokio sleep: this function runs
-            // inside a program driven by `async_io::block_on` (the CLI),
-            // which has no tokio reactor.
-            async_io::Timer::after(Duration::from_millis(200)).await;
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 }
