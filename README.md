@@ -93,7 +93,7 @@ cargo build --release
 cargo build --package timetrack-service
 cargo test --workspace --features timetrack-gui/portal-stub   # unit tests (GUI tests need the system libs below)
 bash scripts/e2e.sh           # end-to-end checks against a real service
-bash scripts/gui-smoke.sh     # Wayland GUI checks: Weston headless launch, service IPC, Dark/Light/System themes
+bash scripts/gui-smoke.sh     # Wayland GUI checks: Sway headless launch, service IPC, Dark/Light/System themes
 ```
 
 Coverage is informational, never a gate (#111). One-time setup
@@ -145,13 +145,13 @@ On Linux the GUI additionally needs the system libraries gpui links against:
 apt install libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig-dev
 ```
 
-`gui-smoke.sh` runs the GUI against a headless Wayland compositor
-(`weston --backend=headless`, or your active Wayland session with
-`TT_USE_SESSION_WAYLAND=1`), using software Vulkan/OpenGL (`mesa-vulkan-drivers`
-/ `vulkan-swrast`, or an extracted driver via `TT_LAVAPIPE_DIR`) so CI runners
-without a GPU present cleanly. Without Weston or a live Wayland socket,
-`TT_ALLOW_HEADLESS=1` still exercises startup, service IPC, and shutdown via
-GPUI's headless backend.
+`gui-smoke.sh` runs the GUI against a headless Sway Wayland compositor
+(`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`, `WLR_LIBINPUT_NO_DEVICES=1`, or
+your active Wayland session with `TT_USE_SESSION_WAYLAND=1`), using software
+Vulkan/OpenGL (`mesa-vulkan-drivers` / `vulkan-swrast`, or an extracted driver
+via `TT_LAVAPIPE_DIR`) so CI runners without a GPU present cleanly. Without Sway
+or a live Wayland socket, `TT_ALLOW_HEADLESS=1` still exercises startup, service
+IPC, and shutdown via GPUI's headless backend.
 
 ## Running
 

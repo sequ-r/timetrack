@@ -500,13 +500,35 @@ impl TimetrackView {
         if let Some(filter) = vm.filter_line.as_deref() {
             card = card.child(
                 div()
-                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
                     .py_1()
                     .rounded_md()
                     .bg(rgba(palette.raised_bg))
-                    .text_sm()
-                    .text_color(rgba(palette.muted_text))
-                    .child(filter.to_string()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgba(palette.muted_text))
+                            .child(filter.to_string()),
+                    )
+                    .child(ghost_icon_button(
+                        ElementId::from("clear-entry-filter"),
+                        Icon::Close,
+                        13.0,
+                        rgba(palette.muted_text),
+                        palette,
+                        self.entity.clone(),
+                        |view| {
+                            view.entry_filter.clear();
+                            view.selected = 0;
+                        },
+                    )),
             );
         }
 
@@ -523,11 +545,9 @@ impl TimetrackView {
                 .into_any_element();
         }
 
-        let rows = vm
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(idx, row)| render_entry_row(idx, row, resolved_theme, palette));
+        let rows = vm.entries.iter().enumerate().map(|(idx, row)| {
+            render_entry_row(idx, row, resolved_theme, palette, self.entity.clone())
+        });
 
         card.child(div().flex().flex_col().gap_1().children(rows))
             .when_some(load_more, |el, btn| el.child(btn))
@@ -540,21 +560,38 @@ fn render_entry_row(
     row: &EntryRowVm,
     resolved_theme: ResolvedTheme,
     palette: &Palette,
+    entity: Option<gpui::Entity<TimetrackView>>,
 ) -> impl IntoElement {
     let hover_bg = rgba(palette.hover_bg);
+    let click_entity = entity.clone();
+    let edit_entity = entity.clone();
+    let delete_entity = entity;
     div()
+        .id(ElementId::from(("entry-row", idx as u64)))
         .flex()
         .items_center()
         .gap_3()
         .px_2p5()
         .py_1p5()
         .rounded_lg()
+        .cursor_pointer()
         .bg(if row.selected {
             rgba(palette.raised_bg)
         } else {
             rgba(palette.transparent)
         })
         .hover(move |s| s.bg(hover_bg))
+        .when_some(click_entity, |el, entity| {
+            el.on_click(move |ev, _window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.selected = idx;
+                    if ev.click_count() == 2 {
+                        view.open_edit_dialog();
+                    }
+                    cx.notify();
+                });
+            })
+        })
         .child(
             div()
                 .flex_shrink_0()
@@ -581,8 +618,35 @@ fn render_entry_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .truncate()
                 .text_color(rgba(palette.body_text))
                 .child(row.label.clone()),
         )
+        .when(row.selected, |el| {
+            el.child(ghost_icon_button(
+                ElementId::from(("entry-edit", idx as u64)),
+                Icon::Edit,
+                13.0,
+                rgba(palette.muted_text),
+                palette,
+                edit_entity,
+                move |view| {
+                    view.selected = idx;
+                    view.open_edit_dialog();
+                },
+            ))
+            .child(ghost_icon_button(
+                ElementId::from(("entry-delete", idx as u64)),
+                Icon::Trash,
+                13.0,
+                rgba(palette.danger),
+                palette,
+                delete_entity,
+                move |view| {
+                    view.selected = idx;
+                    view.open_delete_confirm();
+                },
+            ))
+        })
 }

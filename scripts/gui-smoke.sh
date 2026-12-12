@@ -2,11 +2,12 @@
 # Native Wayland smoke check for the GUI.
 #
 # Starts a private timetrack-service, seeds data via the CLI, and launches
-# timetrack-gui on Wayland — either a headless Weston compositor (default when
-# `weston` is installed, e.g. CI) or an active Wayland session when
+# timetrack-gui on Wayland — either a headless Sway compositor (default when
+# `sway` is installed, e.g. CI; advertises `wl_seat` + `xdg_wm_base` for
+# gpui_platform_linux) or an active Wayland session when
 # `TT_USE_SESSION_WAYLAND=1`. Xvfb/X11/XTest/ImageMagick are never used.
 #
-# In containers without Weston or a display server, setting
+# In containers without Sway or a display server, setting
 # `TT_ALLOW_HEADLESS=1` still exercises startup, service IPC, live push
 # updates across theme modes, and clean shutdown via GPUI's headless backend.
 #
@@ -41,7 +42,8 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/tt-gui-wayland.XXXXXX")
 STORE="$WORK/store.json"
 GUI_PID=""
 SVC_PID=""
-WESTON_PID=""
+COMPOSITOR_PID=""
+SWAY_IPC=""
 
 pass=0
 fail=0
@@ -57,7 +59,7 @@ contains() { # contains <desc> <needle> <haystack>
 cleanup() {
   [ -n "${GUI_PID:-}" ] && kill "$GUI_PID" 2>/dev/null || true
   [ -n "${SVC_PID:-}" ] && kill "$SVC_PID" 2>/dev/null || true
-  [ -n "${WESTON_PID:-}" ] && kill "$WESTON_PID" 2>/dev/null || true
+  [ -n "${COMPOSITOR_PID:-}" ] && kill "$COMPOSITOR_PID" 2>/dev/null || true
   wait 2>/dev/null || true
   if [ "$fail" -gt 0 ] && [ -n "${TT_SMOKE_ARTIFACTS:-}" ]; then
     mkdir -p "$TT_SMOKE_ARTIFACTS"
@@ -68,40 +70,58 @@ cleanup() {
 trap cleanup EXIT
 
 MODE=""
-if command -v weston >/dev/null 2>&1 && [ "${TT_USE_SESSION_WAYLAND:-0}" != "1" ]; then
+if command -v sway >/dev/null 2>&1 && [ "${TT_USE_SESSION_WAYLAND:-0}" != "1" ]; then
   WL_RUNTIME="$WORK/xdg-runtime"
   mkdir -p -m 0700 "$WL_RUNTIME"
-  WL_SOCKET="wayland-tt-$$"
-  # Run headless Weston under software GL/Vulkan so CI runners with no GPU work cleanly.
-  XDG_RUNTIME_DIR="$WL_RUNTIME" \
-    LIBGL_ALWAYS_SOFTWARE=1 \
-    GALLIUM_DRIVER=llvmpipe \
-    weston --backend=headless --no-config --socket="$WL_SOCKET" --width=1280 --height=900 \
-    >"$WORK/weston.log" 2>&1 &
-  WESTON_PID=$!
+  SWAY_IPC="$WORK/sway-ipc.sock"
+  cat >"$WORK/sway.conf" <<'EOF'
+output HEADLESS-1 resolution 1280x900
+default_border none
+EOF
 
-  wl_ready=0
+  # Run headless Sway with pixman renderer and no libinput hardware so CI runners
+  # get a working wl_seat (`seat0`) and virtual output without a GPU or X11.
+  XDG_RUNTIME_DIR="$WL_RUNTIME" \
+    WLR_BACKENDS=headless \
+    WLR_RENDERER=pixman \
+    WLR_LIBINPUT_NO_DEVICES=1 \
+    SWAYSOCK="$SWAY_IPC" \
+    sway --unsupported-gpu -c "$WORK/sway.conf" >"$WORK/sway.log" 2>&1 &
+  COMPOSITOR_PID=$!
+
+  WL_SOCKET=""
   for _ in $(seq 1 30); do
-    if [ -S "$WL_RUNTIME/$WL_SOCKET" ]; then
-      wl_ready=1
-      break
-    fi
-    if ! kill -0 "$WESTON_PID" 2>/dev/null; then
+    for sock in "$WL_RUNTIME"/wayland-*; do
+      if [ -S "$sock" ]; then
+        WL_SOCKET=$(basename "$sock")
+        break
+      fi
+    done
+    [ -n "$WL_SOCKET" ] && break
+    if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
       break
     fi
     sleep 0.5
   done
-  if [ "$wl_ready" != 1 ]; then
-    echo "headless Weston failed to bind Wayland socket:" >&2
-    cat "$WORK/weston.log" >&2 || true
+  if [ -z "$WL_SOCKET" ]; then
+    echo "headless Sway failed to bind Wayland socket:" >&2
+    cat "$WORK/sway.log" >&2 || true
     exit 1
   fi
   export XDG_RUNTIME_DIR="$WL_RUNTIME"
   export WAYLAND_DISPLAY="$WL_SOCKET"
+  export SWAYSOCK="$SWAY_IPC"
   export XDG_SESSION_TYPE=wayland
   export DISPLAY=""
   unset GPUI_HEADLESS || true
   MODE="wayland"
+
+  if command -v swaymsg >/dev/null 2>&1 && [ -S "$SWAYSOCK" ]; then
+    SEATS=$(swaymsg -s "$SWAYSOCK" -t get_seats 2>/dev/null || true)
+    contains "headless sway provides wl_seat (seat0)" "seat0" "$SEATS"
+    OUTPUTS=$(swaymsg -s "$SWAYSOCK" -t get_outputs 2>/dev/null || true)
+    contains "headless sway provides virtual output" "HEADLESS-1" "$OUTPUTS"
+  fi
 elif [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
   export XDG_SESSION_TYPE=wayland
   export DISPLAY=""
@@ -113,7 +133,7 @@ elif [ "${TT_ALLOW_HEADLESS:-0}" = "1" ]; then
   export DISPLAY=""
   MODE="headless"
 else
-  echo "no Wayland compositor available: install weston, run in a Wayland session, or set TT_ALLOW_HEADLESS=1" >&2
+  echo "no Wayland compositor available: install sway, run in a Wayland session, or set TT_ALLOW_HEADLESS=1" >&2
   exit 2
 fi
 
@@ -244,6 +264,17 @@ launch_gui_pass() {
   if [ "$MODE" = "wayland" ]; then
     contains "$label selected Wayland backend" "backend=Wayland" "$log_text"
     contains "$label rendered first frame" "first frame rendered" "$log_text"
+    if [ -n "${SWAY_IPC:-}" ] && command -v swaymsg >/dev/null 2>&1 && [ -S "$SWAY_IPC" ]; then
+      local tree_ok=0
+      for _ in $(seq 1 10); do
+        if swaymsg -s "$SWAY_IPC" -t get_tree 2>/dev/null | grep -q '"TimeTrack"'; then
+          tree_ok=1
+          break
+        fi
+        sleep 0.3
+      done
+      check "$label mapped Wayland toplevel in Sway tree" "1" "$tree_ok"
+    fi
   fi
   contains "$label connected to service" "connected to the service" "$log_text"
 

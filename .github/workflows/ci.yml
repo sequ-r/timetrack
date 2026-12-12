@@ -32,10 +32,11 @@ env:
   # workspace needs them -- without them the build fails, which reads as a
   # broken test rather than as a missing -dev package (README, "Building").
   GUI_LIBS: libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig-dev
-  # gui-smoke runs the real GUI against a headless Wayland compositor (weston
-  # --backend=headless) on software Vulkan (mesa-vulkan-drivers) plus fonts
-  # for GPUI text shaping.
-  GUI_RIG: weston fonts-dejavu-core mesa-vulkan-drivers
+  # gui-smoke runs the real GUI against a headless Sway Wayland compositor
+  # (WLR_BACKENDS=headless, WLR_RENDERER=pixman, WLR_LIBINPUT_NO_DEVICES=1)
+  # which advertises `wl_seat` + `xdg_wm_base` without Xvfb/X11, alongside
+  # software Vulkan (mesa-vulkan-drivers) and fonts for GPUI text shaping.
+  GUI_RIG: sway fonts-dejavu-core mesa-vulkan-drivers
 
 jobs:
   fmt:

@@ -507,3 +507,15 @@ fn an_export_issued_under_an_active_filter_holds_the_full_scoped_rows() {
     assert_eq!(request.anchor_ms, Some(anchor));
     assert_eq!(request.period_id, "2026-W41");
 }
+
+#[test]
+fn cycle_index_wraps_both_directions_and_handles_empty() {
+    use super::state::cycle_index;
+    assert_eq!(cycle_index(0, 0, 1), 0);
+    assert_eq!(cycle_index(0, 0, -1), 0);
+    assert_eq!(cycle_index(0, 1, 1), 0);
+    assert_eq!(cycle_index(0, 1, -1), 0);
+    assert_eq!(cycle_index(0, 3, 1), 1);
+    assert_eq!(cycle_index(2, 3, 1), 0);
+    assert_eq!(cycle_index(0, 3, -1), 2);
+}

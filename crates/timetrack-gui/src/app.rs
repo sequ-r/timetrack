@@ -20,7 +20,8 @@ use self::outcomes::pending_outcome;
 use self::prefs::{GuiPrefs, load_prefs, save_prefs};
 use self::service::{Action, Msg, now_ms, spawn_service_thread};
 use self::state::{
-    EntryFilter, ServiceCache, display_tz, newest_quick_add, show_connecting, snapshot_tz,
+    EntryFilter, ServiceCache, cycle_index, display_tz, newest_quick_add, show_connecting,
+    snapshot_tz,
 };
 use self::status::{StatusKind, StatusMsg, is_connection_notice};
 use self::tabs::{Tab, cycle_tab};
@@ -128,13 +129,7 @@ impl TimetrackView {
 
     pub(crate) fn cycle_active_project(&mut self, delta: i32) {
         let count = self.active_projects().len();
-        if count == 0 {
-            self.project_cursor = 0;
-            return;
-        }
-        let len = count as isize;
-        let next = ((self.project_cursor as isize + delta as isize).rem_euclid(len)) as usize;
-        self.project_cursor = next;
+        self.project_cursor = cycle_index(self.project_cursor, count, delta);
     }
 
     /// Re-render a few times a second so a queued service snapshot shows up

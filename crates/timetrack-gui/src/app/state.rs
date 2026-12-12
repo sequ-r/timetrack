@@ -68,6 +68,15 @@ impl EntryFilter {
     }
 }
 
+/// Cycle a cursor across a list of length `len`, returning `0` when empty.
+pub(crate) fn cycle_index(current: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (current as isize + delta as isize).rem_euclid(len as isize) as usize
+    }
+}
+
 /// The service's zone, from the snapshot's name, strictly (#102).
 ///
 /// The GUI never reads its own `TZ`: the service is the zone authority.
