@@ -32,15 +32,10 @@ env:
   # workspace needs them -- without them the build fails, which reads as a
   # broken test rather than as a missing -dev package (README, "Building").
   GUI_LIBS: libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig-dev
-  # gui-smoke drives the real GUI on a headless X server, so it needs: Xvfb
-  # itself; xdpyinfo to wait for it; setxkbmap, because an Xvfb server has no
-  # keymap and every keysym lookup would otherwise return 0; ImageMagick to
-  # read the pixels back; libXtst for the XTest helper the script compiles;
-  # fonts for gpui to shape text with; and a software Vulkan driver, because
-  # Xvfb implements no DRI3 and Mesa's GPU drivers need it to present.
-  GUI_RIG: >-
-    xvfb x11-utils x11-xserver-utils imagemagick libxtst-dev fonts-dejavu-core
-    mesa-vulkan-drivers
+  # gui-smoke runs the real GUI against a headless Wayland compositor (weston
+  # --backend=headless) on software Vulkan (mesa-vulkan-drivers) plus fonts
+  # for GPUI text shaping.
+  GUI_RIG: weston fonts-dejavu-core mesa-vulkan-drivers
 
 jobs:
   fmt:
@@ -172,20 +167,14 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           apt-packages: ${{ env.GUI_LIBS }} ${{ env.GUI_RIG }}
-      # The smoke check starts all three binaries itself, so this is the whole
-      # workspace in release mode -- the long build, and the one check that can
-      # say the toolkit still paints, hit-tests and reads the keyboard.
-      # The feature is what compiles in the save-dialog stub the smoke check
-      # drives: no live portal exists on a headless X server. The release
-      # workflow builds without it, so a published binary has no stub.
+      # Build release binaries for the Wayland smoke check.
       - run: >-
           cargo build --release --locked
           --package timetrack-gui --package timetrack-service --package timetrack-cli
-          --features timetrack-gui/portal-stub
-      - name: Run the smoke check
+      - name: Run the Wayland GUI smoke check
         env:
-          # A failed run copies its screenshots and logs here for the step
-          # below: the runner's own /tmp does not outlive the job.
+          # A failed run copies its logs here for the step below: the runner's
+          # own /tmp does not outlive the job.
           TT_SMOKE_ARTIFACTS: ${{ runner.temp }}/gui-smoke-artifacts
         run: bash scripts/gui-smoke.sh
       - uses: actions/upload-artifact@v7

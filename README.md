@@ -93,7 +93,7 @@ cargo build --release
 cargo build --package timetrack-service
 cargo test --workspace --features timetrack-gui/portal-stub   # unit tests (GUI tests need the system libs below)
 bash scripts/e2e.sh           # end-to-end checks against a real service
-bash scripts/gui-smoke.sh     # headless GUI checks: paint, quick-add click, keyboard, confirm dialogs, tabs, export picker/preview/save
+bash scripts/gui-smoke.sh     # Wayland GUI checks: Weston headless launch, service IPC, Dark/Light/System themes
 ```
 
 Coverage is informational, never a gate (#111). One-time setup
@@ -145,20 +145,13 @@ On Linux the GUI additionally needs the system libraries gpui links against:
 apt install libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig-dev
 ```
 
-`gui-smoke.sh` runs the GUI on Xvfb, screenshots it and drives it through the
-X11 XTest extension, so it needs no display of its own — but Xvfb implements
-no DRI3 and Mesa's GPU drivers need it to present, so the GUI needs a software
-Vulkan driver there (Arch: `vulkan-swrast`, Debian/Ubuntu:
-`mesa-vulkan-drivers`; the script also accepts an extracted one via
-`TT_LAVAPIPE_DIR`). Without it the window opens and stays black, which the
-script reports as a driver problem rather than as a failure of the app.
-
-The GUI's keyboard was the one thing headless checks could not reach: an Xvfb
-server has no keymap, so every keysym lookup returns 0 and no keystroke can be
-delivered. `setxkbmap` gives it one, so `gui-smoke.sh` now presses `1` and `q`
-and asserts both. The window's root element still needs its id and `FocusHandle`
-for `on_key_down` to fire at all — that requirement did not go away with the
-toolkit.
+`gui-smoke.sh` runs the GUI against a headless Wayland compositor
+(`weston --backend=headless`, or your active Wayland session with
+`TT_USE_SESSION_WAYLAND=1`), using software Vulkan/OpenGL (`mesa-vulkan-drivers`
+/ `vulkan-swrast`, or an extracted driver via `TT_LAVAPIPE_DIR`) so CI runners
+without a GPU present cleanly. Without Weston or a live Wayland socket,
+`TT_ALLOW_HEADLESS=1` still exercises startup, service IPC, and shutdown via
+GPUI's headless backend.
 
 ## Running
 
