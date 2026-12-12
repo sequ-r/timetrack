@@ -100,6 +100,7 @@ pub(crate) fn build_project_prompt_vm(prompt: &ProjectPrompt) -> ProjectPromptVm
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecolourPromptVm {
     pub(crate) title: String,
+    pub(crate) project_name: String,
     pub(crate) preview_colour: Option<u32>,
     pub(crate) value_text: String,
     pub(crate) error: Option<String>,
@@ -113,6 +114,7 @@ pub(crate) fn build_recolour_prompt_vm(prompt: &RecolourPrompt) -> RecolourPromp
     };
     RecolourPromptVm {
         title: format!("RECOLOUR {}", prompt.project_name),
+        project_name: prompt.project_name.clone(),
         preview_colour,
         value_text: format!("{}_", prompt.text),
         error: prompt.error.clone(),

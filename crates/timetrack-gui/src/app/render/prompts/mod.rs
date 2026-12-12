@@ -7,42 +7,46 @@
 
 //! The prompt panels, drawn above the tab content.
 //!
-//! They live here, in the shared wrapper, rather than inside `render_home`:
-//! a prompt can be opened from any tab (the shortcuts are global), so
-//! drawing it only on Home produced a modal that was never painted and that
-//! took the keyboard anyway.
+//! Keeping them in the shared wrapper ensures global shortcuts render above
+//! whichever tab is open and keeps `panel_bg` (`#1a1a26` in dark mode) scoped to
+//! modal panels and the titlebar.
 
 mod confirms;
 mod forms;
 
 use super::super::TimetrackView;
 use super::super::dialogs::ActiveModal;
-use super::super::theme;
+use super::super::theme::{self, Palette, ResolvedTheme};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{Animation, AnimationExt as _, Div, ElementId, IntoElement, div, ease_out_quint, rgba};
 
-/// The shared prompt panel shell: one bordered panel above the tab content,
-/// where the eye already is.
-pub(super) fn prompt_panel() -> Div {
+/// The shared prompt panel shell: one hairline-bordered panel floating above
+/// the tab content.
+pub(super) fn prompt_panel(palette: &Palette) -> Div {
     div()
         .mx_6()
         .mt_3()
         .mb_1()
         .px_6()
-        .py_3()
-        .rounded_md()
+        .py_4()
+        .gap_2()
+        .rounded_xl()
         .border_1()
-        .border_color(rgba(theme::BORDER_SUBTLE))
+        .border_color(rgba(palette.border_subtle))
         .flex()
         .flex_col()
-        .bg(rgba(theme::PANEL_BG))
+        .bg(rgba(palette.panel_bg))
 }
 
 impl TimetrackView {
     /// The prompt panels, drawn above the tab content.
-    pub(crate) fn render_prompts(&self) -> impl IntoElement {
+    pub(crate) fn render_prompts(
+        &self,
+        resolved_theme: ResolvedTheme,
+        palette: &Palette,
+    ) -> impl IntoElement {
         let motion = theme::motion_enabled();
         let key = self.modal.as_ref().map(ActiveModal::kind);
         let key_str = format!("{key:?}");
@@ -55,36 +59,42 @@ impl TimetrackView {
             .flex_col()
             .when_some(self.modal.as_ref(), |el, modal| {
                 el.child(match modal {
-                    ActiveModal::Entry(dlg) => self.render_entry_dialog(dlg).into_any_element(),
-                    ActiveModal::Project(prompt) => {
-                        self.render_project_prompt(prompt).into_any_element()
+                    ActiveModal::Entry(dlg) => {
+                        self.render_entry_dialog(dlg, palette).into_any_element()
                     }
+                    ActiveModal::Project(prompt) => self
+                        .render_project_prompt(prompt, palette)
+                        .into_any_element(),
                     ActiveModal::Split(prompt) => {
-                        self.render_split_prompt(prompt).into_any_element()
+                        self.render_split_prompt(prompt, palette).into_any_element()
                     }
-                    ActiveModal::Merge(confirm) => {
-                        self.render_merge_confirm(confirm).into_any_element()
-                    }
-                    ActiveModal::Delete(confirm) => {
-                        self.render_delete_confirm(confirm).into_any_element()
-                    }
-                    ActiveModal::Recolour(prompt) => {
-                        self.render_recolour_prompt(prompt).into_any_element()
-                    }
+                    ActiveModal::Merge(confirm) => self
+                        .render_merge_confirm(confirm, palette)
+                        .into_any_element(),
+                    ActiveModal::Delete(confirm) => self
+                        .render_delete_confirm(confirm, palette)
+                        .into_any_element(),
+                    ActiveModal::Recolour(prompt) => self
+                        .render_recolour_prompt(prompt, resolved_theme, palette)
+                        .into_any_element(),
                     ActiveModal::DeleteProject(confirm) => self
-                        .render_delete_project_confirm(confirm)
+                        .render_delete_project_confirm(confirm, palette)
                         .into_any_element(),
-                    ActiveModal::Source(dlg) => self.render_source_dialog(dlg).into_any_element(),
+                    ActiveModal::Source(dlg) => {
+                        self.render_source_dialog(dlg, palette).into_any_element()
+                    }
                     ActiveModal::SourceRemove(confirm) => self
-                        .render_source_remove_confirm(confirm)
+                        .render_source_remove_confirm(confirm, palette)
                         .into_any_element(),
-                    ActiveModal::Sync(dlg) => self.render_sync_dialog(dlg).into_any_element(),
-                    ActiveModal::SyncCode(dlg) => {
-                        self.render_sync_code_dialog(dlg).into_any_element()
+                    ActiveModal::Sync(dlg) => {
+                        self.render_sync_dialog(dlg, palette).into_any_element()
                     }
-                    ActiveModal::SyncUnpair(confirm) => {
-                        self.render_sync_unpair_confirm(confirm).into_any_element()
-                    }
+                    ActiveModal::SyncCode(dlg) => self
+                        .render_sync_code_dialog(dlg, palette)
+                        .into_any_element(),
+                    ActiveModal::SyncUnpair(confirm) => self
+                        .render_sync_unpair_confirm(confirm, palette)
+                        .into_any_element(),
                 })
             })
             .with_animation(

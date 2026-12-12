@@ -5,13 +5,24 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-//! The recolour prompt: one `RRGGBB` hex field for a project's colour
-//! (#104).
-//!
-//! Plain keystroke editing like the other prompts, and likewise pure state
-//! so resolving is unit-testable without a window. The hex spelling is the
-//! core's (`timetrack_core::parse_colour`), shared with the CLI's
-//! `recolour`, so the two front ends accept exactly the same text.
+//! The recolour prompt: preset swatches plus an `RRGGBB` hex field for a
+//! project's colour (#104).
+
+/// Twelve distinct preset colours offered alongside manual hex entry.
+pub(crate) const COLOR_PRESETS: [(&str, u32); 12] = [
+    ("Coral", 0xe05d65),
+    ("Amber", 0xe8833a),
+    ("Gold", 0xd9a026),
+    ("Green", 0x2ea043),
+    ("Teal", 0x2aa198),
+    ("Sky", 0x3b9eff),
+    ("Indigo", 0x6366f1),
+    ("Violet", 0x9b6dff),
+    ("Magenta", 0xe05aa0),
+    ("Rose", 0xf472b6),
+    ("Slate", 0x7c8aa5),
+    ("Lime", 0x7cb342),
+];
 
 /// The recolour prompt for one project, prefilled with its current colour
 /// (empty when it has none — and empty is also how a colour is cleared).
@@ -38,6 +49,14 @@ impl RecolourPrompt {
             orig_colour: colour,
             error: None,
         }
+    }
+
+    /// Update the typed hex field from a clickable swatch or Clear button.
+    pub(crate) fn select_colour(&mut self, colour: Option<u32>) {
+        self.text = colour
+            .map(|c| format!("{:06x}", c & 0x00ff_ffff))
+            .unwrap_or_default();
+        self.error = None;
     }
 }
 
@@ -128,5 +147,28 @@ mod tests {
         let p = RecolourPrompt::new("p1".into(), "Wo\nrk".into(), None);
         assert_eq!(p.project_name, "Wo rk");
         assert_eq!(p.project_id, "p1", "the id is the identity, untouched");
+    }
+
+    #[test]
+    fn color_presets_are_distinct_and_select_colour_updates_text() {
+        assert_eq!(COLOR_PRESETS.len(), 12);
+        let mut hexes: Vec<u32> = COLOR_PRESETS.iter().map(|(_, c)| *c).collect();
+        hexes.sort_unstable();
+        hexes.dedup();
+        assert_eq!(hexes.len(), COLOR_PRESETS.len());
+
+        let mut p = RecolourPrompt::new("p1".into(), "Work".into(), Some(0xe05d65));
+        p.error = Some("stale".into());
+        p.select_colour(Some(0x3b9eff));
+        assert_eq!(p.text, "3b9eff");
+        assert!(p.error.is_none());
+        assert_eq!(
+            resolve_recolour(&p),
+            Ok(RecolourSave::Apply(Some(0x3b9eff)))
+        );
+
+        p.select_colour(None);
+        assert_eq!(p.text, "");
+        assert_eq!(resolve_recolour(&p), Ok(RecolourSave::Apply(None)));
     }
 }

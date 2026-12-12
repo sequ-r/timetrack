@@ -211,21 +211,31 @@ impl TimetrackView {
 
     /// Open the project prompt to rename the current project.
     pub(super) fn open_rename_prompt(&mut self) {
-        let current = self
-            .current_project()
-            .map(|p| (p.id.clone(), p.name.clone()));
+        let current = self.current_project().map(|p| p.id.clone());
         match current {
-            Some((id, name)) => {
-                self.status = None;
-                let caret = super::textline::Caret::at_end(&name);
-                self.modal = Some(ActiveModal::Project(ProjectPrompt {
-                    edit_id: Some(id),
-                    caret,
-                    name,
-                    error: None,
-                }));
-            }
+            Some(id) => self.open_rename_prompt_for(&id),
             None => self.status = Some(StatusMsg::local("nothing to rename")),
+        }
+    }
+
+    /// Open the project prompt to rename an explicit project.
+    pub(crate) fn open_rename_prompt_for(&mut self, project_id: &str) {
+        if let Some(p) = self
+            .cache
+            .snapshot
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .cloned()
+        {
+            self.status = None;
+            let caret = super::textline::Caret::at_end(&p.name);
+            self.modal = Some(ActiveModal::Project(ProjectPrompt {
+                edit_id: Some(p.id),
+                caret,
+                name: p.name,
+                error: None,
+            }));
         }
     }
 
@@ -342,6 +352,25 @@ impl TimetrackView {
             }
         }
         true
+    }
+
+    /// Select a preset colour (or `None` to clear) in the open recolour prompt.
+    pub(crate) fn select_recolour_preset(&mut self, colour: Option<u32>) {
+        if let Some(ActiveModal::Recolour(prompt)) = self.modal.as_mut() {
+            prompt.select_colour(colour);
+        }
+    }
+
+    /// Save the open recolour prompt from a mouse click on the Save button.
+    pub(crate) fn save_recolour_prompt(&mut self) {
+        self.recolour_save();
+    }
+
+    /// Cancel the open recolour prompt without saving.
+    pub(crate) fn cancel_recolour_prompt(&mut self) {
+        if matches!(self.modal, Some(ActiveModal::Recolour(_))) {
+            self.modal = None;
+        }
     }
 
     /// Validate the recolour prompt and send it.

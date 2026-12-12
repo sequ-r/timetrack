@@ -5,100 +5,215 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-//! The GUI's colour palette.
-//!
-//! The render code used to repeat the same hex literals in a dozen places.
-//! Naming them here keeps the palette in one file: a colour is changed in
-//! one edit, and a colour that appears in two places is visibly the same
-//! one.
-//!
-//! The colours are in `0xRRGGBBAA` form, which is what gpui's `rgba`
-//! takes; the opaque ones end in `ff`.
+//! The GUI's colour system: Light, Dark, and System theme resolution, adaptive
+//! palettes, project badge colour derivation, and reduced-motion animations.
 
-use gpui::{Rgba, rgb, rgba};
+use gpui::{Rgba, WindowAppearance, rgb, rgba};
 
-/// The window's background.
-pub(super) const WINDOW_BG: u32 = 0x11111bff;
+/// User-selected UI appearance mode stored in GUI preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ThemePreference {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
 
-/// The panel background: the titlebar and the prompt panels.
-pub(super) const PANEL_BG: u32 = 0x1a1a26ff;
+impl ThemePreference {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
 
-/// The raised background: the selected row, the selected tab, the focused
-/// field, and the track the per-project bars fill.
-pub(super) const RAISED_BG: u32 = 0x2a2a3aff;
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
 
-/// The muted grey: the secondary labels, and a project that has no colour
-/// of its own.
-pub(super) const MUTED_TEXT: u32 = 0x7a7a90ff;
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
 
-/// The accent: the durations and the highlighted numbers.
-pub(super) const ACCENT: u32 = 0x7fd3ffff;
+    pub(crate) fn resolve(self, appearance: WindowAppearance) -> ResolvedTheme {
+        match self {
+            Self::Light => ResolvedTheme::Light,
+            Self::Dark => ResolvedTheme::Dark,
+            Self::System => match appearance {
+                WindowAppearance::Light | WindowAppearance::VibrantLight => ResolvedTheme::Light,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ResolvedTheme::Dark,
+            },
+        }
+    }
+}
 
-/// The action green: the quick-add, export and start-service buttons.
-pub(super) const ACTION: u32 = 0x2ea043ff;
+/// Concrete Light/Dark theme resolved for the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedTheme {
+    Light,
+    Dark,
+}
 
-/// The unarchive button's green, translucent: the quiet half of the
-/// archive pair.
-pub(super) const ACTION_FADED: u32 = 0x2ea04366;
+/// Concrete RGBA palette (`0xRRGGBBAA`) for a [`ResolvedTheme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Palette {
+    pub(crate) window_bg: u32,
+    pub(crate) panel_bg: u32,
+    pub(crate) card_bg: u32,
+    pub(crate) raised_bg: u32,
+    pub(crate) hover_bg: u32,
+    pub(crate) neutral_button_bg: u32,
+    pub(crate) border_subtle: u32,
+    pub(crate) window_border: u32,
+    pub(crate) focus_ring: u32,
+    pub(crate) muted_text: u32,
+    pub(crate) hint_text: u32,
+    pub(crate) row_text: u32,
+    pub(crate) strong_text: u32,
+    pub(crate) body_text: u32,
+    pub(crate) selected_text: u32,
+    pub(crate) on_action_text: u32,
+    pub(crate) accent: u32,
+    pub(crate) action: u32,
+    pub(crate) action_faded: u32,
+    pub(crate) warning: u32,
+    pub(crate) danger: u32,
+    pub(crate) transparent: u32,
+}
 
-/// The dimmest grey: the hints under the fields.
-pub(super) const HINT_TEXT: u32 = 0x6a6a80ff;
+impl Palette {
+    pub(crate) const fn for_theme(theme: ResolvedTheme) -> Self {
+        match theme {
+            ResolvedTheme::Dark => Self {
+                window_bg: 0x1111_1bff,
+                panel_bg: 0x1a1a_26ff,
+                card_bg: 0x1616_22ff,
+                raised_bg: 0x2626_36ff,
+                hover_bg: 0x2222_32ff,
+                neutral_button_bg: 0x2e2e_40ff,
+                border_subtle: 0x2a2a_3acc,
+                window_border: 0x3a3a_4aff,
+                focus_ring: 0x7fd3_ffcc,
+                muted_text: 0x7a7a_90ff,
+                hint_text: 0x6a6a_80ff,
+                row_text: 0x9a9a_b0ff,
+                strong_text: 0xc8c8_d8ff,
+                body_text: 0xe6e6_f0ff,
+                selected_text: 0xffff_ffff,
+                on_action_text: 0xffff_ffff,
+                accent: 0x7fd3_ffff,
+                action: 0x2ea0_43ff,
+                action_faded: 0x2ea0_4366,
+                warning: 0xd299_22ff,
+                danger: 0xe06c_75ff,
+                transparent: 0x0000_0000,
+            },
+            ResolvedTheme::Light => Self {
+                window_bg: 0xf4f6_faff,
+                panel_bg: 0xffff_ffff,
+                card_bg: 0xffff_ffff,
+                raised_bg: 0xe7eb_f3ff,
+                hover_bg: 0xedf0_f7ff,
+                neutral_button_bg: 0xe3e7_f0ff,
+                border_subtle: 0xd8de_eaff,
+                window_border: 0xc7cf_deff,
+                focus_ring: 0x2563_ebcc,
+                muted_text: 0x646c_7eff,
+                hint_text: 0x7b83_96ff,
+                row_text: 0x4b53_66ff,
+                strong_text: 0x1f25_33ff,
+                body_text: 0x1418_24ff,
+                selected_text: 0x1115_21ff,
+                on_action_text: 0xffff_ffff,
+                accent: 0x1d6f_ebff,
+                action: 0x2ea0_43ff,
+                action_faded: 0x2ea0_4328,
+                warning: 0xb453_09ff,
+                danger: 0xcf22_2eff,
+                transparent: 0x0000_0000,
+            },
+        }
+    }
+}
 
-/// The danger red: the close button.
-pub(super) const DANGER: u32 = 0xe06c75ff;
+/// Adaptive colours for a colored project pill and weekly progress bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProjectBadgeStyle {
+    pub(crate) dot: Rgba,
+    pub(crate) bg: Rgba,
+    pub(crate) border: Rgba,
+    pub(crate) text: Rgba,
+    pub(crate) bar: Rgba,
+}
 
-/// The grey of the secondary text in a row.
-pub(super) const ROW_TEXT: u32 = 0x9a9ab0ff;
+fn blend_channel(a: u8, b: u8, weight_b_pct: u32) -> u8 {
+    let wa = 100 - weight_b_pct;
+    ((u32::from(a) * wa + u32::from(b) * weight_b_pct) / 100) as u8
+}
 
-/// The bright grey of the emphasised text.
-pub(super) const STRONG_TEXT: u32 = 0xc8c8d8ff;
+fn mix_rgb(base: u32, target: u32, weight_target_pct: u32) -> u32 {
+    let r = blend_channel(
+        ((base >> 16) & 0xff) as u8,
+        ((target >> 16) & 0xff) as u8,
+        weight_target_pct,
+    );
+    let g = blend_channel(
+        ((base >> 8) & 0xff) as u8,
+        ((target >> 8) & 0xff) as u8,
+        weight_target_pct,
+    );
+    let b = blend_channel(
+        (base & 0xff) as u8,
+        (target & 0xff) as u8,
+        weight_target_pct,
+    );
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
 
-/// The body text colour.
-pub(super) const BODY_TEXT: u32 = 0xe6e6f0ff;
-
-/// The warning amber: the over-24h notice and the inline errors.
-pub(super) const WARNING: u32 = 0xd29922ff;
-
-/// The plain white of the text that carries emphasis by brightness alone:
-/// the week total, the focused field's label, the selected tab, and the
-/// text on the green action buttons. It used to be spelled
-/// `rgb(0xffffff)` at every call site.
-pub(super) const SELECTED_TEXT: u32 = 0xffffffff;
-
-/// Fully transparent: the resting background of a row or field that is
-/// only painted while selected or focused.
-pub(super) const TRANSPARENT: u32 = 0x00000000;
-
-/// The neutral button background: Recolour/Delete/Archive and their
-/// Export-tab equivalents, a step lighter than the selected row so a
-/// button reads as raised even off a panel.
-pub(super) const NEUTRAL_BUTTON_BG: u32 = 0x3a3a4aff;
-
-/// The focus ring: the border drawn around the field that owns the
-/// keyboard, so focus is a shape and not only a brighter fill. The
-/// accent at 80% alpha, so it sits on a panel without shouting.
-pub(super) const FOCUS_RING: u32 = 0x7fd3ffcc;
-
-/// The border that separates a prompt panel from the tab content
-/// behind it: the raised background at 80% alpha. gpui has no shadow
-/// here, so a 1px edge is what says "this floats above the list".
-pub(super) const BORDER_SUBTLE: u32 = 0x2a2a3acc;
-
-/// The window's own 1px edge (#163): the neutral button grey, opaque, so
-/// a visible frame survives even if the compositor drops its shadow or
-/// frame during an interactive move on Wayland. Deliberately clear of
-/// every colour the headless smoke check counts (`#11111b` and `#2ea043`
-/// at 5% fuzz, `#1a1a26` at 1%, and white), so no baseline changes with
-/// it. Same value as `NEUTRAL_BUTTON_BG` today, but a separate name: the
-/// window edge and the buttons must be free to drift apart.
-pub(super) const WINDOW_BORDER: u32 = 0x3a3a4aff;
+/// Derive tinted pill background, border, legible label text, dot, and bar
+/// colours for a project's optional `0xRRGGBB` colour under `theme`.
+pub(crate) fn project_badge_style(
+    colour: Option<u32>,
+    theme: ResolvedTheme,
+    palette: &Palette,
+) -> ProjectBadgeStyle {
+    match colour {
+        Some(c) => {
+            let clean = c & 0x00ff_ffff;
+            let (bg_alpha, border_alpha, text_rgb) = match theme {
+                ResolvedTheme::Dark => (0x26, 0x5c, mix_rgb(clean, 0x00ff_ffff, 45)),
+                ResolvedTheme::Light => (0x1c, 0x48, mix_rgb(clean, 0x0014_1824, 48)),
+            };
+            ProjectBadgeStyle {
+                dot: rgb(clean),
+                bg: rgba((clean << 8) | bg_alpha),
+                border: rgba((clean << 8) | border_alpha),
+                text: rgb(text_rgb),
+                bar: rgb(clean),
+            }
+        }
+        None => ProjectBadgeStyle {
+            dot: rgba(palette.muted_text),
+            bg: rgba(palette.raised_bg),
+            border: rgba(palette.border_subtle),
+            text: rgba(palette.strong_text),
+            bar: rgba(palette.accent),
+        },
+    }
+}
 
 /// Whether decorative motion (fades, pulses) may run, from the
 /// `TIMETRACK_REDUCED_MOTION` environment variable.
-///
-/// Every animation checks this first and renders its final state
-/// directly when it is false. Only the literal `1` disables motion, so
-/// a typo never silently freezes the UI mid-fade.
 pub(super) fn motion_enabled() -> bool {
     motion_enabled_from(std::env::var("TIMETRACK_REDUCED_MOTION").ok().as_deref())
 }
@@ -122,26 +237,12 @@ pub(super) const HERO_PULSE_MS: u64 = 200;
 /// How long a prompt panel takes to fade in when it mounts.
 pub(super) const PROMPT_FADE_MS: u64 = 150;
 
-/// A project's own colour, or the muted grey when it has none.
-///
-/// The colour comes from the service in `0xRRGGBB` form, so it is
-/// converted here rather than at the call site.
-pub(super) fn project_colour(colour: Option<u32>) -> Rgba {
-    match colour {
-        Some(c) => rgb(c),
-        None => rgba(MUTED_TEXT),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn reduced_motion_env_only_the_literal_1_disables_motion() {
-        // The gate every animation checks first: unset, empty, and any
-        // other value keep motion on; only an explicit `1` turns it off,
-        // so a typo never silently freezes the UI mid-fade.
         assert!(motion_enabled_from(None));
         assert!(motion_enabled_from(Some("")));
         assert!(motion_enabled_from(Some("0")));
@@ -151,15 +252,67 @@ mod tests {
 
     #[test]
     fn hero_pulse_starts_dim_and_lands_fully_opaque() {
-        // The pulse is opacity-only feedback that a quick-add landed:
-        // it must start visibly dimmer and end exactly at the resting
-        // opacity, or the total would stay permanently washed out.
         assert_eq!(hero_opacity(0.0), 0.35);
         assert_eq!(hero_opacity(1.0), 1.0);
         assert!(hero_opacity(0.5) > hero_opacity(0.0));
         assert!(hero_opacity(0.5) < hero_opacity(1.0));
-        // Out-of-range deltas (a misbehaving easing) stay renderable.
         assert_eq!(hero_opacity(-1.0), 0.35);
         assert_eq!(hero_opacity(2.0), 1.0);
+    }
+
+    #[test]
+    fn theme_preference_parses_and_resolves_system_appearance() {
+        assert_eq!(ThemePreference::default(), ThemePreference::Dark);
+        for pref in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            assert_eq!(ThemePreference::parse(pref.as_str()), Some(pref));
+        }
+        assert_eq!(ThemePreference::parse("DARK"), Some(ThemePreference::Dark));
+        assert_eq!(ThemePreference::parse("bogus"), None);
+
+        assert_eq!(
+            ThemePreference::System.resolve(WindowAppearance::Light),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            ThemePreference::System.resolve(WindowAppearance::VibrantLight),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            ThemePreference::System.resolve(WindowAppearance::Dark),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            ThemePreference::System.resolve(WindowAppearance::VibrantDark),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            ThemePreference::Light.resolve(WindowAppearance::Dark),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            ThemePreference::Dark.resolve(WindowAppearance::Light),
+            ResolvedTheme::Dark
+        );
+    }
+
+    #[test]
+    fn project_badge_style_adapts_contrast_for_light_and_dark() {
+        let dark_p = Palette::for_theme(ResolvedTheme::Dark);
+        let light_p = Palette::for_theme(ResolvedTheme::Light);
+
+        let dark_colored = project_badge_style(Some(0x3b9eff), ResolvedTheme::Dark, &dark_p);
+        let light_colored = project_badge_style(Some(0x3b9eff), ResolvedTheme::Light, &light_p);
+        assert_eq!(dark_colored.dot, rgb(0x3b9eff));
+        assert_eq!(dark_colored.bar, rgb(0x3b9eff));
+        // Dark theme mixes badge text lighter; light theme mixes badge text darker.
+        assert!(dark_colored.text.r > light_colored.text.r);
+
+        let uncolored = project_badge_style(None, ResolvedTheme::Dark, &dark_p);
+        assert_eq!(uncolored.dot, rgba(dark_p.muted_text));
+        assert_eq!(uncolored.bar, rgba(dark_p.accent));
     }
 }

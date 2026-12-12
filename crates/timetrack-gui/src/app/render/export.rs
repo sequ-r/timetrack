@@ -5,25 +5,24 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-//! The Export tab. The service owns aggregation, so what is shown here is
-//! exactly what a CSV would contain, rather than a second aggregation that
-//! could disagree with the totals on Home.
+//! The Export tab: spacious period/range cards, clean icon controls, four
+//! green export buttons, and a coloured-pill row preview.
 
 use super::super::TimetrackView;
 use super::super::export::picker::RangeEnd;
 use super::super::export::save::{
     export_location_text, export_preview_entries, export_preview_entries_between,
 };
+use super::super::icons::{Icon, icon};
 use super::super::mouse::{FieldHit, MouseField, field_mouse};
 use super::super::service::{Action, ExportCall, export_range_request, export_request, now_ms};
 use super::super::status::StatusMsg;
-use super::super::{display_tz, snapshot_tz, theme};
+use super::super::theme::{Palette, ResolvedTheme};
+use super::super::{display_tz, snapshot_tz};
+use super::badge::{project_pill, section_card};
 use gpui::prelude::*;
-use gpui::{ElementId, IntoElement, div, rgba};
+use gpui::{ElementId, IntoElement, div, px, rgba};
 
-/// What a pill in the scope row selects (#133): a fixed scope, or the
-/// custom from/to range. The click carries no zone: each arm resolves it
-/// from the snapshot at the click site.
 #[derive(Debug, Clone, Copy)]
 enum Choice {
     Scope(timetrack_core::ExportScope),
@@ -31,128 +30,130 @@ enum Choice {
 }
 
 impl TimetrackView {
-    /// Export. The service owns aggregation, so what is shown here is exactly
-    /// what a CSV would contain, rather than a second aggregation that could
-    /// disagree with the totals on Home.
-    pub(crate) fn render_export(&self) -> impl IntoElement {
+    /// Export: centered control-plane layout with hairline cards, icon steppers,
+    /// and coloured project pills in the preview.
+    pub(crate) fn render_export(
+        &self,
+        resolved_theme: ResolvedTheme,
+        palette: &Palette,
+    ) -> impl IntoElement {
         if self.connecting() {
-            return self.render_connecting().into_any_element();
+            return self.render_connecting(palette).into_any_element();
         }
-        // Drawing only (labels and preview): the export click below
-        // re-resolves strictly before anything is computed or sent.
         let tz = display_tz(&self.cache.snapshot);
-        div()
-            .id("export-scroll")
-            .flex_1()
-            .flex_col()
-            .px_6()
-            .py_2()
-            .overflow_y_scroll()
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .text_sm()
-                    .text_color(rgba(theme::MUTED_TEXT))
+                    .text_color(rgba(palette.muted_text))
+                    .child(icon(Icon::Export, 14.0, rgba(palette.muted_text)))
                     .child("EXPORT"),
             )
             .child(
                 div()
-                    .pt_2()
-                    .text_color(rgba(theme::STRONG_TEXT))
+                    .text_sm()
+                    .text_color(rgba(palette.row_text))
                     .child(format!(
-                        "{} entries · {} this week · {} all time",
+                        "{} entries · {} week · {} all",
                         self.cache.snapshot.entries.len(),
                         timetrack_core::format_duration(self.cache.snapshot.week.total_ms),
                         timetrack_core::format_duration(self.cache.snapshot.total_ms),
                     )),
-            )
-            .child(self.render_export_scope())
+            );
+
+        let scope_card = section_card(palette)
+            .child(self.render_export_scope(palette))
             .child(if self.export.picker.is_range() {
-                self.render_export_range(&tz).into_any_element()
+                self.render_export_range(&tz, palette).into_any_element()
             } else {
-                self.render_export_anchor(&tz).into_any_element()
+                self.render_export_anchor(&tz, palette).into_any_element()
             })
-            .child(self.render_export_actions())
-            .child(self.render_export_preview(&tz))
+            .child(self.render_export_actions(palette));
+
+        let inner = div()
+            .w_full()
+            .max_w(px(740.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px_6()
+            .py_5()
+            .child(header)
+            .child(scope_card)
+            .child(self.render_export_preview(&tz, resolved_theme, palette));
+
+        div()
+            .id("export-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(inner)
             .into_any_element()
     }
 
-    /// The SCOPE section: the three pills following the picker's scope,
-    /// plus the custom range (#133).
-    fn render_export_scope(&self) -> impl IntoElement {
-        // Scope plus anchor: the stepper and the typed day edit one shared
-        // anchor, and all time visibly ignores it. The range choice parks
-        // the anchor and drives the two range days instead. The preview
-        // and the export buttons below follow the showing choice.
-        let mut section = div().child(
-            div()
-                .pt_4()
-                .text_sm()
-                .text_color(rgba(theme::MUTED_TEXT))
-                .child("SCOPE"),
-        );
-        let mut row = div().flex().gap_2().pt_1();
+    /// The scope pills row (#133).
+    fn render_export_scope(&self, palette: &Palette) -> impl IntoElement {
+        let mut row = div().flex().items_center().gap_2();
         for (scope, id, label) in [
             (timetrack_core::ExportScope::Week, "scope-week", "Week"),
             (timetrack_core::ExportScope::Month, "scope-month", "Month"),
             (timetrack_core::ExportScope::All, "scope-all", "All"),
         ] {
-            row = row.child(self.render_scope_pill(scope, id, label));
+            row = row.child(self.render_scope_pill(scope, id, label, palette));
         }
-        row = row.child(self.render_range_pill());
-        section = section.child(row);
-        section
+        row.child(self.render_range_pill(palette))
     }
 
-    /// The RANGE section (#133): the from/to day fields plus any error
-    /// from a bad day. Shown in place of the anchor section while the
-    /// range choice is showing.
-    fn render_export_range(&self, tz: &timetrack_core::Tz) -> impl IntoElement {
-        let mut section = div().child(
-            div()
-                .pt_3()
-                .text_sm()
-                .text_color(rgba(theme::MUTED_TEXT))
-                .child("RANGE"),
-        );
+    /// The custom from..to range fields (#133).
+    fn render_export_range(&self, tz: &timetrack_core::Tz, palette: &Palette) -> impl IntoElement {
+        let mut section = div().flex().flex_col().gap_2();
         section = section.child(
             div()
-                .pt_1()
-                .text_color(rgba(theme::STRONG_TEXT))
-                .child(self.export.picker.range.period_id(tz)),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(palette.strong_text))
+                        .child(self.export.picker.range.period_id(tz)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(palette.hint_text))
+                        .child("t edit · enter set"),
+                ),
         );
         section = section.child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .pt_1()
-                .child(self.render_range_field(RangeEnd::From, "range-from-field"))
-                .child(div().text_color(rgba(theme::MUTED_TEXT)).child(".."))
-                .child(self.render_range_field(RangeEnd::To, "range-to-field")),
-        );
-        section = section.child(
-            div()
-                .pt_1()
-                .text_sm()
-                .text_color(rgba(theme::HINT_TEXT))
-                .child("t type a from day · click a day to retype it · enter set · esc cancel"),
+                .child(self.render_range_field(RangeEnd::From, "range-from-field", palette))
+                .child(div().text_color(rgba(palette.muted_text)).child("–"))
+                .child(self.render_range_field(RangeEnd::To, "range-to-field", palette)),
         );
         if let Some(err) = &self.export.picker.range.error {
-            section = section.child(
-                div()
-                    .pt_1()
-                    .text_color(rgba(theme::WARNING))
-                    .child(err.clone()),
-            );
+            section = section.child(div().text_color(rgba(palette.warning)).child(err.clone()));
         }
         section
     }
 
-    /// One of the range's day fields (#133): the typed day with its caret
-    /// while being edited, the mirror otherwise. Pressing opens it and
-    /// places the caret at the click (#127), like the anchor field —
-    /// and a drag selects.
-    fn render_range_field(&self, end: RangeEnd, id: &'static str) -> impl IntoElement {
+    fn render_range_field(
+        &self,
+        end: RangeEnd,
+        id: &'static str,
+        palette: &Palette,
+    ) -> impl IntoElement {
         let range = &self.export.picker.range;
         let editing = range.editing == Some(end);
         let (text, caret) = match end {
@@ -168,19 +169,25 @@ impl TimetrackView {
         div()
             .id(ElementId::from(id))
             .flex_1()
-            .px_2()
+            .px_2p5()
             .py_1()
-            .rounded_md()
-            .bg(if editing {
-                rgba(theme::RAISED_BG)
+            .rounded_lg()
+            .border_1()
+            .border_color(if editing {
+                rgba(palette.focus_ring)
             } else {
-                rgba(theme::TRANSPARENT)
+                rgba(palette.border_subtle)
             })
-            .text_color(rgba(theme::BODY_TEXT))
+            .bg(if editing {
+                rgba(palette.raised_bg)
+            } else {
+                rgba(palette.transparent)
+            })
+            .text_color(rgba(palette.body_text))
             .child(FieldHit::wrap(
                 MouseField::Range(end),
                 entity.clone(),
-                format!("day {field_text}"),
+                field_text,
             ))
             .cursor_pointer()
             .when_some(entity, move |el, entity| {
@@ -188,179 +195,125 @@ impl TimetrackView {
             })
     }
 
-    /// The ANCHOR section: the stepper, the typed day and its hint, plus any
-    /// error from a bad day.
-    fn render_export_anchor(&self, tz: &timetrack_core::Tz) -> impl IntoElement {
+    /// The period stepper and anchor day field.
+    fn render_export_anchor(&self, tz: &timetrack_core::Tz, palette: &Palette) -> impl IntoElement {
         let picker_active = self.export.picker.is_active();
-        let mut section = div().child(
-            div()
-                .pt_3()
-                .text_sm()
-                .text_color(rgba(theme::MUTED_TEXT))
-                .child("ANCHOR"),
-        );
-        {
-            let mut row = div().flex().items_center().gap_2().pt_1();
-            row = row.child(self.render_step_button("anchor-prev", "< prev", -1));
-            row = row.child(
+        let mut section = div().flex().flex_col().gap_2();
+
+        let stepper = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.render_step_button("anchor-prev", Icon::ChevronLeft, -1, palette))
+            .child(
                 div()
                     .px_3()
                     .py_1()
                     .text_color(if picker_active {
-                        rgba(theme::SELECTED_TEXT)
+                        rgba(palette.selected_text)
                     } else {
-                        rgba(theme::HINT_TEXT)
+                        rgba(palette.hint_text)
                     })
                     .child(self.export.picker.period_label(tz)),
-            );
-            row = row.child(self.render_step_button("anchor-next", "next >", 1));
-            section = section.child(row);
-        }
-        {
-            let field_text = if self.export.picker.editing {
-                super::super::textline::render_with_caret(
-                    &self.export.picker.anchor_text,
-                    &self.export.picker.caret,
-                )
-            } else {
-                self.export.picker.anchor_text.clone()
-            };
-            let entity = self.entity.clone();
-            let mut field = div()
-                .id(ElementId::from("anchor-field"))
-                .flex_1()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(if self.export.picker.editing {
-                    rgba(theme::RAISED_BG)
-                } else {
-                    rgba(theme::TRANSPARENT)
-                })
-                .text_color(if picker_active {
-                    rgba(theme::BODY_TEXT)
-                } else {
-                    rgba(theme::HINT_TEXT)
-                })
-                .child(if picker_active {
-                    FieldHit::wrap(
-                        MouseField::Anchor,
-                        entity.clone(),
-                        format!("day {field_text}"),
-                    )
-                    .into_any_element()
-                } else {
-                    div().child(format!("day {field_text}")).into_any_element()
-                });
-            if picker_active {
-                field = field.cursor_pointer().when_some(entity, |el, entity| {
-                    field_mouse(el, MouseField::Anchor, entity)
-                });
-            } else {
-                field = field.cursor_default();
-            }
-            section = section.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pt_1()
-                    .child(field)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(theme::HINT_TEXT))
-                            .child("(YYYY-MM-DD)"),
-                    ),
-            );
-        }
-        if picker_active {
-            section = section.child(
-                div()
-                    .pt_1()
-                    .text_sm()
-                    .text_color(rgba(theme::HINT_TEXT))
-                    .child("t type a day · [ previous period · ] next period"),
-            );
+            )
+            .child(self.render_step_button("anchor-next", Icon::ChevronRight, 1, palette));
+        section = section.child(stepper);
+
+        let field_text = if self.export.picker.editing {
+            super::super::textline::render_with_caret(
+                &self.export.picker.anchor_text,
+                &self.export.picker.caret,
+            )
         } else {
-            section = section.child(
-                div()
-                    .pt_1()
-                    .text_sm()
-                    .text_color(rgba(theme::HINT_TEXT))
-                    .child("anchor ignored for all time"),
-            );
+            self.export.picker.anchor_text.clone()
+        };
+        let entity = self.entity.clone();
+        let mut field = div()
+            .id(ElementId::from("anchor-field"))
+            .flex_1()
+            .px_2p5()
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(if self.export.picker.editing {
+                rgba(palette.focus_ring)
+            } else {
+                rgba(palette.border_subtle)
+            })
+            .bg(if self.export.picker.editing {
+                rgba(palette.raised_bg)
+            } else {
+                rgba(palette.transparent)
+            })
+            .text_color(if picker_active {
+                rgba(palette.body_text)
+            } else {
+                rgba(palette.hint_text)
+            })
+            .child(if picker_active {
+                FieldHit::wrap(MouseField::Anchor, entity.clone(), field_text).into_any_element()
+            } else {
+                div().child(field_text).into_any_element()
+            });
+        if picker_active {
+            field = field.cursor_pointer().when_some(entity, |el, entity| {
+                field_mouse(el, MouseField::Anchor, entity)
+            });
+        } else {
+            field = field.cursor_default();
         }
-        if let Some(err) = &self.export.picker.error {
-            section = section.child(
+
+        section = section.child(
+            div().flex().items_center().gap_3().child(field).child(
                 div()
-                    .pt_1()
-                    .text_color(rgba(theme::WARNING))
-                    .child(err.clone()),
-            );
+                    .text_sm()
+                    .text_color(rgba(palette.hint_text))
+                    .child(if picker_active {
+                        "YYYY-MM-DD"
+                    } else {
+                        "ignored for All"
+                    }),
+            ),
+        );
+
+        if let Some(err) = &self.export.picker.error {
+            section = section.child(div().text_color(rgba(palette.warning)).child(err.clone()));
         }
         section
     }
 
-    /// The export actions: the CSV shape plus one button per scope and the
-    /// location line naming where the last save went.
-    fn render_export_actions(&self) -> impl IntoElement {
-        let mut section = div();
-        // The columns a CSV export will carry, shown as a header so the shape
-        // is visible without opening a file.
-        section = section.child(
-            div()
-                .pt_4()
-                .text_sm()
-                .text_color(rgba(theme::MUTED_TEXT))
-                .child("CSV COLUMNS"),
-        );
-        section = section.child(
-            div()
-                .pt_1()
-                .text_color(rgba(theme::ROW_TEXT))
-                .child(timetrack_core::CSV_HEADER),
-        );
-
-        // Export actions: fetch the CSV over D-Bus and write it to a
-        // period-stamped name the status line reports. Scopes match the
-        // CLI's `timetrack export --scope week|month|all`; each button saves
-        // its own scope with the shared anchor (all time ignores it), so the
-        // buttons keep working while the preview follows the picker. The
-        // range button (#133) saves the two typed days over the range call
-        // with the CLI-identical status wording.
-        let mut row = div().flex().gap_2().pt_3();
-        for (i, button_scope) in [
-            timetrack_core::ExportScope::Week,
-            timetrack_core::ExportScope::Month,
-            timetrack_core::ExportScope::All,
+    /// Four green (`#2ea043`) export buttons (Week, Month, All, Range) + status
+    /// location line.
+    fn render_export_actions(&self, palette: &Palette) -> impl IntoElement {
+        let mut row = div().flex().items_center().flex_wrap().gap_2p5().pt_1();
+        for (i, (button_scope, label)) in [
+            (timetrack_core::ExportScope::Week, "Week"),
+            (timetrack_core::ExportScope::Month, "Month"),
+            (timetrack_core::ExportScope::All, "All"),
         ]
-        .iter()
+        .into_iter()
         .enumerate()
         {
             let entity = self.entity.clone();
-            let button_scope = *button_scope;
-            let label = format!("Export {}", button_scope.as_str());
             row = row.child(
                 div()
                     .id(ElementId::from(("export", i as u64)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .min_w(px(82.))
                     .px_3()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(rgba(theme::ACTION))
-                    .text_color(rgba(theme::SELECTED_TEXT))
+                    .bg(rgba(palette.action))
+                    .text_color(rgba(palette.on_action_text))
+                    .child(icon(Icon::Download, 13.0, rgba(palette.on_action_text)))
                     .child(label)
                     .when_some(entity, move |el, entity| {
                         el.on_click(move |_ev, _window, cx| {
                             entity.update(cx, |view, cx| {
-                                // Everything about the request is computed
-                                // here, from one snapshot and one zone:
-                                // the destination used to be computed at
-                                // render time and captured, so a zone
-                                // that changed between the last paint and
-                                // the click would have put the file in a
-                                // directory named for a different week.
                                 match snapshot_tz(&view.cache.snapshot) {
                                     Ok(tz) => {
                                         let request = export_request(
@@ -381,22 +334,24 @@ impl TimetrackView {
                     }),
             );
         }
-        // The range export (#133): the two typed days over the range call.
-        // A backwards range never reaches the service: the click refuses
-        // it locally with the service's own wording, and the preview
-        // above already shows it would hold nothing.
         {
             let entity = self.entity.clone();
             row = row.child(
                 div()
                     .id(ElementId::from(("export", 3u64)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .min_w(px(82.))
                     .px_3()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(rgba(theme::ACTION))
-                    .text_color(rgba(theme::SELECTED_TEXT))
-                    .child("Export range")
+                    .bg(rgba(palette.action))
+                    .text_color(rgba(palette.on_action_text))
+                    .child(icon(Icon::Download, 13.0, rgba(palette.on_action_text)))
+                    .child("Range")
                     .when_some(entity, move |el, entity| {
                         el.on_click(move |_ev, _window, cx| {
                             entity.update(cx, |view, cx| {
@@ -423,36 +378,27 @@ impl TimetrackView {
                     }),
             );
         }
-        section = section.child(row);
-        section = section.child(
+        div().flex().flex_col().gap_1p5().child(row).child(
             div()
-                .pt_1()
                 .text_sm()
-                .text_color(rgba(theme::HINT_TEXT))
+                .text_color(rgba(palette.hint_text))
                 .child(export_location_text(
                     self.export
                         .last_dest
                         .as_deref()
                         .map(|dest| (dest, self.export.last_via_portal)),
                 )),
-        );
-        section
+        )
     }
 
-    /// A preview of the first rows of the scoped export, so what is seen
-    /// is what the stakeholder gets: the picker's scope plus anchor, or
-    /// the two range days while the range choice is showing (#133),
-    /// oldest first either way (all time ignores the anchor).
-    fn render_export_preview(&self, tz: &timetrack_core::Tz) -> impl IntoElement {
-        let mut section = div().child(
-            div()
-                .pt_4()
-                .text_sm()
-                .text_color(rgba(theme::MUTED_TEXT))
-                .child("PREVIEW"),
-        );
-        // The range preview follows the two typed days; the scoped preview
-        // keeps following the picker's scope plus anchor.
+    /// Preview of the first 20 rows of the scoped export with coloured project
+    /// pills.
+    fn render_export_preview(
+        &self,
+        tz: &timetrack_core::Tz,
+        resolved_theme: ResolvedTheme,
+        palette: &Palette,
+    ) -> impl IntoElement {
         let preview = if self.export.picker.is_range() {
             export_preview_entries_between(
                 &self.cache.snapshot,
@@ -468,89 +414,131 @@ impl TimetrackView {
                 tz,
             )
         };
-        for e in preview.iter().take(20) {
-            let project = self
+        let mut list = div().flex().flex_col().gap_1p5();
+        if preview.is_empty() {
+            list = list.child(
+                div()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgba(palette.hint_text))
+                    .child("No entries in this scope"),
+            );
+        }
+        for (i, e) in preview.iter().take(20).enumerate() {
+            let proj = self
                 .cache
                 .snapshot
                 .projects
                 .iter()
-                .find(|p| p.id == e.project_id)
+                .find(|p| p.id == e.project_id);
+            let project_name = proj
                 .map(|p| timetrack_core::sanitize_display(&p.name))
                 .unwrap_or_else(|| e.project_id.clone());
-            section = section.child(
+            let project_colour = proj.and_then(|p| p.colour);
+            list = list.child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_3()
-                    .py_1()
-                    .text_color(rgba(theme::ROW_TEXT))
-                    .child(e.id.clone())
-                    .child(project)
-                    .child(timetrack_core::format_duration(e.duration_ms()))
-                    .child(timetrack_core::sanitize_display(e.label())),
+                    .py_0p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(82.))
+                            .text_color(rgba(palette.accent))
+                            .child(timetrack_core::format_duration(e.duration_ms())),
+                    )
+                    .child(project_pill(
+                        ElementId::from(("export-proj", i as u64)),
+                        project_name,
+                        project_colour,
+                        resolved_theme,
+                        palette,
+                        None,
+                        None,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgba(palette.body_text))
+                            .child(timetrack_core::sanitize_display(e.label())),
+                    ),
             );
         }
         if preview.len() > 20 {
-            section = section.child(
+            list = list.child(
                 div()
                     .pt_1()
                     .text_sm()
-                    .text_color(rgba(theme::HINT_TEXT))
+                    .text_color(rgba(palette.hint_text))
                     .child(format!("… and {} more", preview.len() - 20)),
             );
         }
-        section
+        section_card(palette)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgba(palette.muted_text))
+                    .child(format!("PREVIEW ({})", preview.len())),
+            )
+            .child(list)
     }
 
-    /// One scope pill on the Export tab. Neutral rather than green: green is
-    /// the export-action colour the smoke check counts.
     fn render_scope_pill(
         &self,
         scope: timetrack_core::ExportScope,
         id: &'static str,
         label: &'static str,
+        palette: &Palette,
     ) -> impl IntoElement {
-        // A scope pill never shows selected under the range choice: the
-        // scope is parked, not showing, while the range is.
         let selected = !self.export.picker.is_range() && self.export.picker.scope == scope;
-        self.render_choice_pill(id, label, selected, Choice::Scope(scope))
+        self.render_choice_pill(id, label, selected, Choice::Scope(scope), palette)
     }
 
-    /// The range pill on the Export tab (#133): same neutral styling as
-    /// the scope pills, selected exactly while the range is showing.
-    fn render_range_pill(&self) -> impl IntoElement {
+    fn render_range_pill(&self, palette: &Palette) -> impl IntoElement {
         self.render_choice_pill(
             "scope-range",
             "Range",
             self.export.picker.is_range(),
             Choice::Range,
+            palette,
         )
     }
 
-    /// One pill in the scope row: a fixed scope or the range choice.
     fn render_choice_pill(
         &self,
         id: &'static str,
         label: &'static str,
         selected: bool,
         choice: Choice,
+        palette: &Palette,
     ) -> impl IntoElement {
         let entity = self.entity.clone();
+        let hover_bg = rgba(palette.hover_bg);
         div()
             .id(ElementId::from(id))
             .px_3()
             .py_1()
-            .rounded_md()
+            .rounded_lg()
+            .border_1()
+            .border_color(if selected {
+                rgba(palette.focus_ring)
+            } else {
+                rgba(palette.border_subtle)
+            })
             .cursor_pointer()
             .bg(if selected {
-                rgba(theme::RAISED_BG)
+                rgba(palette.raised_bg)
             } else {
-                rgba(theme::TRANSPARENT)
+                rgba(palette.transparent)
             })
             .text_color(if selected {
-                rgba(theme::SELECTED_TEXT)
+                rgba(palette.selected_text)
             } else {
-                rgba(theme::MUTED_TEXT)
+                rgba(palette.muted_text)
             })
+            .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
             .child(label)
             .when_some(entity, move |el, entity| {
                 el.on_click(move |_ev, _window, cx| {
@@ -570,31 +558,34 @@ impl TimetrackView {
             })
     }
 
-    /// One anchor stepper button. Inert (present but clickless) for all time,
-    /// which ignores the anchor. Neutral rather than green, as above.
     fn render_step_button(
         &self,
         id: &'static str,
-        label: &'static str,
+        kind: Icon,
         delta: i32,
+        palette: &Palette,
     ) -> impl IntoElement {
         let active = self.export.picker.is_active();
         let entity = self.entity.clone();
+        let hover_bg = rgba(palette.hover_bg);
+        let fg = if active {
+            rgba(palette.strong_text)
+        } else {
+            rgba(palette.hint_text)
+        };
         let mut button = div()
             .id(ElementId::from(id))
-            .px_3()
-            .py_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_1p5()
             .rounded_md()
-            .bg(rgba(theme::NEUTRAL_BUTTON_BG))
-            .text_color(if active {
-                rgba(theme::STRONG_TEXT)
-            } else {
-                rgba(theme::HINT_TEXT)
-            })
-            .child(label);
+            .bg(rgba(palette.neutral_button_bg))
+            .child(icon(kind, 14.0, fg));
         if active {
             button = button
                 .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
                 .when_some(entity, move |el, entity| {
                     el.on_click(move |_ev, _window, cx| {
                         entity.update(cx, |view, cx| {

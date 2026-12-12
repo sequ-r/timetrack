@@ -12,16 +12,19 @@ use self::dialogs::ActiveModal;
 use self::dialogs::sync::SyncCodeDialog;
 use self::export::ExportState;
 use self::export::picker::RangeEnd;
+pub(crate) use self::icons::EmbeddedIcons;
 use self::ime::ImeState;
 use self::keys::printable_char;
 use self::mouse::MouseState;
 use self::outcomes::pending_outcome;
+use self::prefs::{GuiPrefs, load_prefs, save_prefs};
 use self::service::{Action, Msg, now_ms, spawn_service_thread};
 use self::state::{
     EntryFilter, ServiceCache, display_tz, newest_quick_add, show_connecting, snapshot_tz,
 };
 use self::status::{StatusKind, StatusMsg, is_connection_notice};
 use self::tabs::{Tab, cycle_tab};
+use self::theme::{Palette, ResolvedTheme, ThemePreference};
 use self::update::{AvailableUpdate, UpdateChannel, UpdateKey, UpdateState};
 use gpui::prelude::*;
 use gpui::{
@@ -69,11 +72,16 @@ pub struct TimetrackView {
     ime: ImeState,
     /// Mouse caret placement and drag selection state (#127).
     mouse: MouseState,
+    /// User-chosen appearance mode (System / Light / Dark).
+    theme_pref: ThemePreference,
+    /// Whether the Settings panel is currently displayed in place of the active tab.
+    settings_open: bool,
 }
 
 impl TimetrackView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (snapshots, rx, actions) = spawn_service_thread();
+        let prefs = load_prefs();
         let view = TimetrackView {
             snapshots,
             rx,
@@ -96,9 +104,37 @@ impl TimetrackView {
             },
             ime: ImeState::default(),
             mouse: MouseState::default(),
+            theme_pref: prefs.theme,
+            settings_open: false,
         };
         view.schedule_poll(cx);
         view
+    }
+
+    pub(crate) fn resolved_theme(&self, window: &Window) -> ResolvedTheme {
+        self.theme_pref.resolve(window.appearance())
+    }
+
+    pub(crate) fn set_theme_preference(&mut self, pref: ThemePreference) {
+        if self.theme_pref != pref {
+            self.theme_pref = pref;
+            save_prefs(&GuiPrefs { theme: pref });
+        }
+    }
+
+    pub(crate) fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+    }
+
+    pub(crate) fn cycle_active_project(&mut self, delta: i32) {
+        let count = self.active_projects().len();
+        if count == 0 {
+            self.project_cursor = 0;
+            return;
+        }
+        let len = count as isize;
+        let next = ((self.project_cursor as isize + delta as isize).rem_euclid(len)) as usize;
+        self.project_cursor = next;
     }
 
     /// Re-render a few times a second so a queued service snapshot shows up
@@ -450,10 +486,15 @@ impl TimetrackView {
             _ => {}
         }
         if ev.keystroke.key.as_str() == "tab" {
+            self.settings_open = false;
             self.tab = cycle_tab(self.tab, ev.keystroke.modifiers.shift);
             return true;
         }
         if ev.keystroke.key.as_str() == "escape" {
+            if self.settings_open {
+                self.settings_open = false;
+                return true;
+            }
             if self.entry_filter.is_active() {
                 self.entry_filter.clear();
                 self.selected = 0;
@@ -465,6 +506,7 @@ impl TimetrackView {
         };
         match ch {
             "q" => return false,
+            "," => self.toggle_settings(),
             "1" => self.quick_add(QUICK_ADD_MS[0]),
             "2" => self.quick_add(QUICK_ADD_MS[1]),
             "3" => self.quick_add(QUICK_ADD_MS[2]),
@@ -650,9 +692,11 @@ impl TimetrackView {
                 } else if self.export.picker.is_typing() {
                     "type a day YYYY-MM-DD · enter set · esc cancel".to_string()
                 } else {
-                    let mut hints = "1-4 quick add · a add · e edit · s split · m merge · n project · r rename · u undo · d delete · o source · / filter · tab tabs · j/k move · h/l project · q quit".to_string();
+                    let mut hints =
+                        "1–4 quick add · a add · / filter · , settings · tab tabs · q quit"
+                            .to_string();
                     if let Some(version) = self.update.offer_update() {
-                        hints.push_str(&format!(" · U update to v{version}"));
+                        hints.push_str(&format!(" · U v{version}"));
                     }
                     hints
                 }
@@ -677,6 +721,8 @@ impl Render for TimetrackView {
         self.entity = Some(this.clone());
         let ime_entity = this.clone();
         let maximized = window.is_maximized();
+        let resolved_theme = self.resolved_theme(window);
+        let palette = Palette::for_theme(resolved_theme);
 
         let root = div()
             .id("root")
@@ -684,7 +730,7 @@ impl Render for TimetrackView {
             .flex()
             .flex_col()
             .size_full()
-            .text_color(rgba(theme::BODY_TEXT))
+            .text_color(rgba(palette.body_text))
             .on_key_down(move |ev, _window, cx| {
                 this.update(cx, |view, cx| {
                     if view.clipboard_key(ev, cx) {
@@ -702,25 +748,36 @@ impl Render for TimetrackView {
                     .flex_col()
                     .flex_1()
                     .w_full()
-                    .bg(rgba(theme::WINDOW_BG))
+                    .bg(rgba(palette.window_bg))
                     .border_1()
-                    .border_color(rgba(theme::WINDOW_BORDER))
+                    .border_color(rgba(palette.window_border))
                     .when(!maximized, |el| el.rounded_xl().overflow_hidden())
-                    .child(self.render_titlebar(window))
+                    .child(self.render_titlebar(window, &palette))
                     .child(
                         div()
                             .relative()
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .child(match self.tab {
-                                Tab::Home => self.render_home().into_any_element(),
-                                Tab::Projects => self.render_projects().into_any_element(),
-                                Tab::Export => self.render_export().into_any_element(),
+                            .child(if self.settings_open {
+                                self.render_settings(resolved_theme, &palette)
+                                    .into_any_element()
+                            } else {
+                                match self.tab {
+                                    Tab::Home => self
+                                        .render_home(resolved_theme, &palette)
+                                        .into_any_element(),
+                                    Tab::Projects => self
+                                        .render_projects(resolved_theme, &palette)
+                                        .into_any_element(),
+                                    Tab::Export => self
+                                        .render_export(resolved_theme, &palette)
+                                        .into_any_element(),
+                                }
                             })
-                            .child(self.render_prompts()),
+                            .child(self.render_prompts(resolved_theme, &palette)),
                     )
-                    .child(self.render_footer()),
+                    .child(self.render_footer(&palette)),
             );
         self::ime::ImeRoot::wrap(root.into_any_element(), ime_entity, self.focus.clone())
     }
@@ -735,11 +792,13 @@ mod testsupport;
 mod chrome;
 mod dialogs;
 mod export;
+mod icons;
 mod ime;
 mod keys;
 mod modals;
 mod mouse;
 mod outcomes;
+mod prefs;
 mod render;
 mod service;
 mod source_sync;

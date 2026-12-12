@@ -5,24 +5,28 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-//! Pure view-model builders for the Home tab, decoupled from GPUI elements so
-//! layout data, sorting, filtering, and sync formatting are unit-testable.
+//! Pure view-model builders for the Home tab and Settings sync/source cards,
+//! decoupled from GPUI elements so layout data, sorting, filtering, and sync
+//! formatting are unit-testable.
 
 use super::super::state::{EntryFilter, ServiceCache, display_tz};
-use timetrack_proto::Snapshot;
+use timetrack_proto::{ProjectView, Snapshot};
 
 /// Width of the per-project bar track on Home.
 pub(crate) const PROJECT_BAR_TRACK_PX: f32 = 120.0;
 
-/// Pure view model for the entire Home tab.
+/// Pure view model for the Home tab (and source/sync state reused in Settings).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct HomeViewModel {
     pub(crate) week_total_ms: i64,
     pub(crate) week_total_text: String,
     pub(crate) week_subtitle: String,
     pub(crate) over_24h_warning: Option<String>,
+    pub(crate) sync_alert: Option<String>,
     pub(crate) quick_add_project_id: Option<String>,
     pub(crate) quick_add_project_name: String,
+    pub(crate) quick_add_project_colour: Option<u32>,
+    pub(crate) has_quick_add_to_undo: bool,
     pub(crate) suggestions: Vec<SuggestionRowVm>,
     pub(crate) sources: Vec<SourceRowVm>,
     pub(crate) sync: SyncBannerVm,
@@ -49,7 +53,8 @@ pub(crate) struct SourceRowVm {
     pub(crate) label: String,
     pub(crate) kind: String,
     pub(crate) locator: String,
-    pub(crate) mapping: String,
+    pub(crate) project_name: Option<String>,
+    pub(crate) project_colour: Option<u32>,
     /// `Some(has_credential)` for CalDAV sources; `None` for other kinds.
     pub(crate) caldav_credential: Option<bool>,
 }
@@ -72,7 +77,7 @@ pub(crate) struct SyncConflictRowVm {
     pub(crate) description: String,
 }
 
-/// View model for the Home tab's SYNC section.
+/// View model for the Settings folder-sync section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SyncBannerVm {
     Off,
@@ -87,22 +92,25 @@ pub(crate) enum SyncBannerVm {
     },
 }
 
-/// View model for one per-project row in "THIS WEEK BY PROJECT".
+/// View model for one per-project row in "THIS WEEK".
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ProjectRowVm {
+    pub(crate) id: String,
     pub(crate) name: String,
+    pub(crate) colour: Option<u32>,
     pub(crate) ms: i64,
     pub(crate) bar_width_px: f32,
     pub(crate) duration_text: String,
 }
 
-/// View model for one entry row in "RECENT ENTRIES".
+/// View model for one entry row in "RECENT".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntryRowVm {
     pub(crate) selected: bool,
     pub(crate) is_quick_add: bool,
     pub(crate) duration_text: String,
     pub(crate) project_name: String,
+    pub(crate) project_colour: Option<u32>,
     pub(crate) label: String,
 }
 
@@ -112,7 +120,6 @@ pub(crate) fn short_device_id(id: &str) -> String {
 }
 
 /// Fixed local timestamp string (`YYYY-MM-DD HH:MM`) for sync status/conflicts.
-/// Never uses relative "X ago" text so renders stay deterministic.
 pub(crate) fn format_sync_time(ms: i64, tz: &timetrack_core::Tz) -> String {
     if ms <= 0 {
         return "none".to_string();
@@ -177,6 +184,10 @@ pub(crate) fn filtered_entry_indices(snapshot: &Snapshot, query: &str) -> Vec<us
         .collect()
 }
 
+fn find_project<'a>(projects: &'a [ProjectView], id: &str) -> Option<&'a ProjectView> {
+    projects.iter().find(|p| p.id == id)
+}
+
 /// Build the pure Home tab view model from the cached service state and view cursors.
 pub(crate) fn build_home_model(
     cache: &ServiceCache,
@@ -200,7 +211,7 @@ pub(crate) fn build_home_model(
         }
     );
     let over_24h_warning = (!snap.over_24h_days.is_empty())
-        .then(|| format!("⚠ {} day(s) total more than 24h", snap.over_24h_days.len()));
+        .then(|| format!("{} day(s) > 24h", snap.over_24h_days.len()));
 
     let suggestions = cache
         .suggestions
@@ -216,41 +227,75 @@ pub(crate) fn build_home_model(
     let sources = cache
         .sources
         .iter()
-        .map(|src| SourceRowVm {
-            id: src.id.clone(),
-            label: timetrack_core::sanitize_display(&src.label),
-            kind: src.kind.clone(),
-            locator: timetrack_core::sanitize_display(&src.locator),
-            mapping: match &src.project_id {
-                None => "unmapped".to_string(),
-                Some(pid) => snap
-                    .projects
-                    .iter()
-                    .find(|p| &p.id == pid)
-                    .map(|p| format!("→ {}", timetrack_core::sanitize_display(&p.name)))
-                    .unwrap_or_else(|| format!("→ {pid}")),
-            },
-            caldav_credential: (src.kind == "caldav").then_some(src.has_credential),
+        .map(|src| {
+            let mapped = src
+                .project_id
+                .as_deref()
+                .and_then(|pid| find_project(&snap.projects, pid));
+            SourceRowVm {
+                id: src.id.clone(),
+                label: timetrack_core::sanitize_display(&src.label),
+                kind: src.kind.clone(),
+                locator: timetrack_core::sanitize_display(&src.locator),
+                project_name: mapped
+                    .map(|p| timetrack_core::sanitize_display(&p.name))
+                    .or_else(|| src.project_id.clone()),
+                project_colour: mapped.and_then(|p| p.colour),
+                caldav_credential: (src.kind == "caldav").then_some(src.has_credential),
+            }
         })
         .collect();
 
     let sync = build_sync_banner(cache, &tz);
+    let sync_alert = match &sync {
+        SyncBannerVm::Off => None,
+        SyncBannerVm::Enabled {
+            missing_key_warning,
+            needs_repair_warning,
+            error_text,
+            conflicts,
+            ..
+        } => {
+            if let Some(err) = error_text {
+                Some(err.clone())
+            } else if *missing_key_warning {
+                Some("sync key missing — open Settings".into())
+            } else if *needs_repair_warning {
+                Some("sync repair needed — open Settings".into())
+            } else if !conflicts.is_empty() {
+                Some(format!(
+                    "{} sync conflict(s) — open Settings",
+                    conflicts.len()
+                ))
+            } else {
+                None
+            }
+        }
+    };
 
-    let mut project_totals: Vec<(String, i64)> = active_projects
+    let mut project_totals: Vec<(String, String, Option<u32>, i64)> = active_projects
         .iter()
         .map(|p| {
             (
+                p.id.clone(),
                 timetrack_core::sanitize_display(&p.name),
+                p.colour,
                 snap.week.per_project.get(&p.id).copied().unwrap_or(0),
             )
         })
         .collect();
-    project_totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let max_ms = project_totals.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
+    project_totals.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+    let max_ms = project_totals
+        .iter()
+        .map(|(_, _, _, ms)| *ms)
+        .max()
+        .unwrap_or(0);
     let projects = project_totals
         .into_iter()
-        .map(|(name, ms)| ProjectRowVm {
+        .map(|(id, name, colour, ms)| ProjectRowVm {
+            id,
             name,
+            colour,
             ms,
             bar_width_px: bar_width(ms, max_ms),
             duration_text: timetrack_core::format_duration(ms),
@@ -267,30 +312,27 @@ pub(crate) fn build_home_model(
         ))
     } else {
         Some(format!(
-            "filter {:?} · {}/{} shown · / to edit · esc to clear",
+            "/{} · {}/{} shown · esc clear",
             timetrack_core::sanitize_display(&entry_filter.query),
             visible.len(),
             snap.entries.len(),
         ))
     };
 
-    let project_name = |id: &str| -> String {
-        snap.projects
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| timetrack_core::sanitize_display(&p.name))
-            .unwrap_or_else(|| id.to_string())
-    };
     let entries = visible
         .into_iter()
         .enumerate()
         .map(|(pos, i)| {
             let e = &snap.entries[i];
+            let proj = find_project(&snap.projects, &e.project_id);
             EntryRowVm {
                 selected: pos == selected,
                 is_quick_add: e.source == timetrack_proto::EntrySource::QuickAdd,
                 duration_text: timetrack_core::format_duration(e.duration_ms()),
-                project_name: project_name(&e.project_id),
+                project_name: proj
+                    .map(|p| timetrack_core::sanitize_display(&p.name))
+                    .unwrap_or_else(|| e.project_id.clone()),
+                project_colour: proj.and_then(|p| p.colour),
                 label: timetrack_core::sanitize_display(e.label()),
             }
         })
@@ -298,18 +340,25 @@ pub(crate) fn build_home_model(
 
     let shown = snap.entries.len();
     let total = snap.total_entries;
-    let load_more_label =
-        (shown < total).then(|| format!("Load older entries (showing {shown} of {total})"));
+    let load_more_label = (shown < total).then(|| format!("Load more ({shown}/{total})"));
+
+    let has_quick_add_to_undo = snap
+        .entries
+        .iter()
+        .any(|e| e.source == timetrack_proto::EntrySource::QuickAdd);
 
     HomeViewModel {
         week_total_ms: week.total_ms,
         week_total_text: timetrack_core::format_duration(week.total_ms),
         week_subtitle,
         over_24h_warning,
+        sync_alert,
         quick_add_project_id: current_project.map(|p| p.id.clone()),
         quick_add_project_name: current_project
             .map(|p| timetrack_core::sanitize_display(&p.name))
             .unwrap_or_else(|| "no project".into()),
+        quick_add_project_colour: current_project.and_then(|p| p.colour),
+        has_quick_add_to_undo,
         suggestions,
         sources,
         sync,
@@ -317,9 +366,9 @@ pub(crate) fn build_home_model(
         filter_line,
         entries,
         empty_entries_message: if entry_filter.is_active() {
-            "No entries match the filter — esc clears it."
+            "No matches — esc clears"
         } else {
-            "Nothing tracked yet — press 1 to add 5 minutes."
+            "No entries yet — press 1 or click 5m"
         },
         load_more_label,
     }
@@ -337,10 +386,10 @@ fn build_sync_banner(cache: &ServiceCache, tz: &timetrack_core::Tz) -> SyncBanne
         .unwrap_or_else(|| "(no folder)".to_string());
     let last_sync_label = match status.last_sync_at {
         Some(ts) => format_sync_time(ts, tz),
-        None => "never synced".to_string(),
+        None => "never".to_string(),
     };
     let mut summary_text = format!(
-        "{folder_label} · dev {} · last sync {last_sync_label}",
+        "{folder_label} · {} · synced {last_sync_label}",
         short_device_id(&status.device_id)
     );
     if status.merged_through > 0 {
@@ -373,7 +422,7 @@ fn build_sync_banner(cache: &ServiceCache, tz: &timetrack_core::Tz) -> SyncBanne
             warning: peer
                 .last_warning
                 .as_ref()
-                .map(|w| format!("⚠ {}", timetrack_core::sanitize_display(w))),
+                .map(|w| timetrack_core::sanitize_display(w)),
         })
         .collect();
     let conflicts = cache
@@ -381,10 +430,8 @@ fn build_sync_banner(cache: &ServiceCache, tz: &timetrack_core::Tz) -> SyncBanne
         .iter()
         .map(|conflict| {
             let meta = format!(
-                "lost @{} ({}) to @{} ({})",
-                format_sync_time(conflict.loser_updated_at, tz),
+                "{} vs {}",
                 short_device_id(&conflict.loser_device_id),
-                format_sync_time(conflict.winner_updated_at, tz),
                 short_device_id(&conflict.winner_device_id),
             );
             SyncConflictRowVm {
@@ -433,7 +480,7 @@ mod tests {
         ProjectView {
             id: id.into(),
             name: name.into(),
-            colour: None,
+            colour: Some(0x3b9eff),
             archived: false,
         }
     }
@@ -600,29 +647,30 @@ mod tests {
         };
         let vm = build_home_model(&cache, &filter, 1, 1);
         assert_eq!(vm.week_subtitle, "this week · 1 entry");
-        assert_eq!(
-            vm.over_24h_warning.as_deref(),
-            Some("⚠ 1 day(s) total more than 24h")
-        );
+        assert_eq!(vm.over_24h_warning.as_deref(), Some("1 day(s) > 24h"));
+        assert_eq!(vm.sync_alert.as_deref(), Some("sync error: disk full"));
         assert_eq!(vm.quick_add_project_id.as_deref(), Some("p2"));
         assert_eq!(vm.quick_add_project_name, "Home");
+        assert_eq!(vm.quick_add_project_colour, Some(0x3b9eff));
+        assert!(vm.has_quick_add_to_undo);
         assert_eq!(vm.projects.len(), 2);
+        assert_eq!(vm.projects[0].id, "p1");
         assert_eq!(vm.projects[0].name, "Deep Work");
+        assert_eq!(vm.projects[0].colour, Some(0x3b9eff));
         assert_eq!(vm.projects[0].bar_width_px, PROJECT_BAR_TRACK_PX);
         assert_eq!(vm.projects[1].bar_width_px, PROJECT_BAR_TRACK_PX / 2.0);
         assert_eq!(vm.entries.len(), 2);
         assert!(!vm.entries[0].selected);
         assert!(vm.entries[0].is_quick_add);
+        assert_eq!(vm.entries[0].project_colour, Some(0x3b9eff));
         assert!(vm.entries[1].selected);
         assert_eq!(
             vm.filter_line.as_deref(),
-            Some("filter \"deep\" · 2/3 shown · / to edit · esc to clear")
+            Some("/deep · 2/3 shown · esc clear")
         );
-        assert_eq!(
-            vm.load_more_label.as_deref(),
-            Some("Load older entries (showing 3 of 10)")
-        );
-        assert_eq!(vm.sources[0].mapping, "→ Deep Work");
+        assert_eq!(vm.load_more_label.as_deref(), Some("Load more (3/10)"));
+        assert_eq!(vm.sources[0].project_name.as_deref(), Some("Deep Work"));
+        assert_eq!(vm.sources[0].project_colour, Some(0x3b9eff));
         assert_eq!(vm.sources[0].caldav_credential, Some(false));
         match vm.sync {
             SyncBannerVm::Enabled {

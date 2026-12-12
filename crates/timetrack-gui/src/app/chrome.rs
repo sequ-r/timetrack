@@ -7,28 +7,25 @@
 
 //! The window's own chrome: the draggable titlebar regions and the window
 //! controls.
-//!
-//! The window has no system title bar (see `main.rs`), so the drag handle,
-//! the tab strip and the minimize/maximize/close buttons live in one row
-//! that this module builds.
 
-use super::theme;
+use super::icons::{Icon, icon};
+use super::theme::Palette;
 use gpui::prelude::*;
 use gpui::{ElementId, MouseButton, Window, WindowControlArea, div, rgba};
 
 /// A region of the integrated titlebar that drags the undecorated window.
-///
-/// Left-drag moves the window, right-click opens the window menu, and a
-/// double-click toggles maximize, like a system title bar. The platform
-/// ignores `window_control_area` on Linux, so the move starts here
-/// explicitly; where the marker is honoured it does the same job.
-pub(super) fn titlebar_drag(id: &'static str, stretch: bool, label: &str) -> impl IntoElement {
+pub(super) fn titlebar_drag(
+    id: &'static str,
+    stretch: bool,
+    label: &str,
+    palette: &Palette,
+) -> impl IntoElement {
     let mut region = div()
         .id(ElementId::from(id))
         .px_2()
         .py_1()
         .text_sm()
-        .text_color(rgba(theme::MUTED_TEXT))
+        .text_color(rgba(palette.muted_text))
         .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.start_window_move();
@@ -47,37 +44,46 @@ pub(super) fn titlebar_drag(id: &'static str, stretch: bool, label: &str) -> imp
     region.child(label.to_string())
 }
 
-/// The maximize button's glyph: a square to expand, nested squares to
-/// restore, following the window's current state.
-pub(super) fn maximize_glyph(is_maximized: bool) -> &'static str {
-    if is_maximized { "▣" } else { "□" }
+/// The maximize button's icon: a square to expand, nested squares to restore.
+pub(super) fn maximize_icon(is_maximized: bool) -> Icon {
+    if is_maximized {
+        Icon::Restore
+    } else {
+        Icon::Maximize
+    }
 }
 
 /// One of the integrated window controls: minimize, maximize or close.
-///
-/// Neutral grey, never the action green (which the smoke check counts), with
-/// the close glyph in red. The `window_control_area` marker is honoured on
-/// platforms with native hit-testing; the click handler below is what acts on
-/// Linux, where the marker is ignored.
 pub(super) fn window_button(
     id: &'static str,
-    label: &str,
+    kind: Icon,
     area: WindowControlArea,
     danger: bool,
+    palette: &Palette,
     on_click: impl Fn(&mut Window) + 'static,
 ) -> impl IntoElement {
     div()
         .id(ElementId::from(id))
-        .px_3()
-        .py_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_2p5()
+        .py_1p5()
         .rounded_md()
         .cursor_pointer()
-        .text_color(if danger {
-            rgba(theme::DANGER)
-        } else {
-            rgba(theme::ROW_TEXT)
+        .hover({
+            let hover = rgba(palette.hover_bg);
+            move |s| s.bg(hover)
         })
-        .child(label.to_string())
+        .child(icon(
+            kind,
+            14.0,
+            if danger {
+                rgba(palette.danger)
+            } else {
+                rgba(palette.row_text)
+            },
+        ))
         .window_control_area(area)
         .on_click(move |_, window, _| on_click(window))
 }
@@ -88,9 +94,7 @@ mod tests {
 
     #[test]
     fn maximize_button_names_the_action_it_will_take() {
-        // A square to expand, nested squares to restore: the button always
-        // states what pressing it does, following the window's state.
-        assert_eq!(maximize_glyph(false), "□");
-        assert_eq!(maximize_glyph(true), "▣");
+        assert_eq!(maximize_icon(false), Icon::Maximize);
+        assert_eq!(maximize_icon(true), Icon::Restore);
     }
 }

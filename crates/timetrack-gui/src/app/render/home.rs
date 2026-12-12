@@ -5,15 +5,22 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-//! The Home tab: the week total first, then quick add, then projects, then
-//! recent entries. Everything below the total is deliberately quieter.
+//! The Home tab: centered big-clock week total first, then calm control-plane
+//! quick-add dock + colored project pill, optional pending suggestions,
+//! colored weekly project breakdown, and recent entries.
 
 use std::time::Duration;
 
 use super::super::TimetrackView;
+use super::super::icons::{Icon, icon};
+use super::super::state::newest_quick_add;
+use super::super::theme::{
+    Palette, ResolvedTheme, hero_opacity, motion_enabled, project_badge_style,
+};
 use super::super::{service::Action, theme};
+use super::badge::{ghost_icon_button, icon_button, project_pill, section_card};
 use super::home_model::{
-    EntryRowVm, HomeViewModel, PROJECT_BAR_TRACK_PX, ProjectRowVm, SourceRowVm, SuggestionRowVm,
+    EntryRowVm, HomeViewModel, PROJECT_BAR_TRACK_PX, ProjectRowVm, SuggestionRowVm,
     build_home_model,
 };
 use gpui::prelude::*;
@@ -24,18 +31,20 @@ use timetrack_core::QUICK_ADD_MS;
 pub(crate) use super::home_model::filtered_entry_indices;
 
 impl TimetrackView {
-    /// Snapshot indices of the entries the active filter keeps, in
-    /// snapshot order. The cursor (`selected`) is a position in this
-    /// list, and every entry action translates it first (#131).
+    /// Snapshot indices of the entries the active filter keeps, in snapshot order (#131).
     pub(crate) fn visible_entry_indices(&self) -> Vec<usize> {
         super::home_model::filtered_entry_indices(&self.cache.snapshot, &self.entry_filter.query)
     }
 
-    /// Home: the week total first, then quick add, then projects, then recent
-    /// entries. Everything below the total is deliberately quieter.
-    pub(crate) fn render_home(&self) -> impl IntoElement {
+    /// Home: centered big-clock tracker hero, compact icon dock, and spacious
+    /// hairline cards below.
+    pub(crate) fn render_home(
+        &self,
+        resolved_theme: ResolvedTheme,
+        palette: &Palette,
+    ) -> impl IntoElement {
         if self.connecting() {
-            return self.render_connecting().into_any_element();
+            return self.render_connecting(palette).into_any_element();
         }
         let vm = build_home_model(
             &self.cache,
@@ -43,74 +52,111 @@ impl TimetrackView {
             self.project_cursor,
             self.selected,
         );
-        let motion = theme::motion_enabled();
+        let motion = motion_enabled();
 
-        let hero = div()
+        let mut hero = div()
             .flex()
             .flex_col()
             .items_center()
-            .gap_1()
+            .gap_1p5()
             .px_6()
             .pt_6()
-            .pb_4()
+            .pb_3()
             .child(
                 div()
                     .text_size(px(72.))
-                    .text_color(rgba(theme::SELECTED_TEXT))
+                    .text_color(rgba(palette.selected_text))
                     .child(vm.week_total_text.clone())
                     .with_animation(
                         ElementId::from(("hero-total", vm.week_total_ms as u64)),
                         Animation::new(Duration::from_millis(theme::HERO_PULSE_MS))
                             .with_easing(ease_out_quint()),
-                        move |el, delta| {
-                            el.opacity(if motion {
-                                theme::hero_opacity(delta)
-                            } else {
-                                1.0
-                            })
-                        },
+                        move |el, delta| el.opacity(if motion { hero_opacity(delta) } else { 1.0 }),
                     ),
             )
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgba(theme::MUTED_TEXT))
+                    .text_color(rgba(palette.muted_text))
                     .child(vm.week_subtitle.clone()),
             );
 
-        let warning = div()
+        if let Some(alert) = vm.over_24h_warning.as_ref().or(vm.sync_alert.as_ref()) {
+            let entity = self.entity.clone();
+            let open_settings_on_click = vm.over_24h_warning.is_none();
+            let hover_bg = rgba(palette.hover_bg);
+            hero = hero.child(
+                div()
+                    .id("home-alert-pill")
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .bg(rgba(palette.card_bg))
+                    .text_sm()
+                    .text_color(rgba(palette.warning))
+                    .child(icon(Icon::Alert, 13.0, rgba(palette.warning)))
+                    .child(alert.clone())
+                    .when(open_settings_on_click, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .when_some(entity, |el, entity| {
+                                el.on_click(move |_ev, _window, cx| {
+                                    entity.update(cx, |view, cx| {
+                                        view.settings_open = true;
+                                        cx.notify();
+                                    });
+                                })
+                            })
+                    }),
+            );
+        }
+
+        let inner = div()
+            .w_full()
+            .max_w(px(740.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap_5()
             .px_6()
-            .pb_1()
-            .text_sm()
-            .text_color(rgba(theme::WARNING))
-            .child(vm.over_24h_warning.clone().unwrap_or_default());
+            .pb_6()
+            .child(hero)
+            .child(self.render_quick_add(&vm, resolved_theme, palette))
+            .child(self.render_suggestions(&vm.suggestions, palette))
+            .child(self.render_week_by_project(&vm.projects, resolved_theme, palette))
+            .child(self.render_entries(&vm, resolved_theme, palette));
 
         div()
             .id("home-scroll")
             .flex_1()
+            .flex()
             .flex_col()
             .overflow_y_scroll()
-            .child(hero)
-            .child(warning)
-            .child(self.render_quick_add(&vm))
-            .child(self.render_suggestions(&vm.suggestions))
-            .child(self.render_sources(&vm.sources))
-            .child(self.render_sync(&vm.sync))
-            .child(render_week_by_project(&vm.projects))
-            .child(render_filter(vm.filter_line.as_deref()))
-            .child(self.render_entries(&vm))
+            .child(inner)
             .into_any_element()
     }
 
-    /// The 5/15/30/60 row, naming the project it will go to.
-    fn render_quick_add(&self, vm: &HomeViewModel) -> impl IntoElement {
-        let mut row = div().flex().items_center().gap_2().px_6().py_3();
-        row = row.child(
-            div()
-                .text_sm()
-                .text_color(rgba(theme::MUTED_TEXT))
-                .child("add time"),
-        );
+    /// Centered 5/15/30/60 quick-add dock, hairline dividers, +/undo icons,
+    /// and clickable colored active project selector.
+    fn render_quick_add(
+        &self,
+        vm: &HomeViewModel,
+        resolved_theme: ResolvedTheme,
+        palette: &Palette,
+    ) -> impl IntoElement {
+        let mut row = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_wrap()
+            .gap_2()
+            .py_1();
+
         for ms in QUICK_ADD_MS {
             let target = vm.quick_add_project_id.clone();
             row = row.child(
@@ -119,8 +165,8 @@ impl TimetrackView {
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .bg(rgba(theme::ACTION))
-                    .text_color(rgba(theme::SELECTED_TEXT))
+                    .bg(rgba(palette.action))
+                    .text_color(rgba(palette.on_action_text))
                     .when(target.is_none(), |this| this.cursor_default())
                     .when(target.is_some(), |this| this.cursor_pointer())
                     .child(format!("{}m", ms / 60_000))
@@ -138,131 +184,173 @@ impl TimetrackView {
                     }),
             );
         }
-        row.child(
+
+        let hairline = || {
             div()
-                .text_sm()
-                .text_color(rgba(theme::ROW_TEXT))
-                .child(format!("→ {}", vm.quick_add_project_name)),
-        )
+                .w(px(1.))
+                .h(px(18.))
+                .mx_1()
+                .bg(rgba(palette.border_subtle))
+        };
+
+        row = row
+            .child(hairline())
+            .child(ghost_icon_button(
+                ElementId::from("home-add-entry"),
+                Icon::Plus,
+                14.0,
+                rgba(palette.body_text),
+                palette,
+                self.entity.clone(),
+                |view| view.open_new_dialog(),
+            ))
+            .when(vm.has_quick_add_to_undo, |el| {
+                el.child(ghost_icon_button(
+                    ElementId::from("home-undo-quick"),
+                    Icon::Undo,
+                    14.0,
+                    rgba(palette.body_text),
+                    palette,
+                    self.entity.clone(),
+                    |view| {
+                        if let Some(id) = newest_quick_add(&view.cache.snapshot) {
+                            view.send(Action::UndoQuickAdd(id));
+                        }
+                    },
+                ))
+            })
+            .child(hairline());
+
+        let project_selector = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(ghost_icon_button(
+                ElementId::from("home-prev-project"),
+                Icon::ChevronLeft,
+                13.0,
+                rgba(palette.muted_text),
+                palette,
+                self.entity.clone(),
+                |view| view.cycle_active_project(-1),
+            ))
+            .child(project_pill(
+                ElementId::from("home-active-project"),
+                vm.quick_add_project_name.clone(),
+                vm.quick_add_project_colour,
+                resolved_theme,
+                palette,
+                self.entity.clone(),
+                vm.quick_add_project_id.clone().map(|id| {
+                    let b: Box<dyn Fn(&mut TimetrackView)> =
+                        Box::new(move |view| view.open_recolour_prompt(&id));
+                    b
+                }),
+            ))
+            .child(ghost_icon_button(
+                ElementId::from("home-next-project"),
+                Icon::ChevronRight,
+                13.0,
+                rgba(palette.muted_text),
+                palette,
+                self.entity.clone(),
+                |view| view.cycle_active_project(1),
+            ));
+
+        row.child(project_selector)
     }
 
-    /// Pending external suggestions (§19).
-    fn render_suggestions(&self, suggestions: &[SuggestionRowVm]) -> impl IntoElement {
+    /// Pending external suggestions (§19) — only shown when items exist.
+    fn render_suggestions(
+        &self,
+        suggestions: &[SuggestionRowVm],
+        palette: &Palette,
+    ) -> impl IntoElement {
         if suggestions.is_empty() {
             return div().into_any_element();
         }
-        let mut list = div().flex().flex_col();
+        let mut list = div().flex().flex_col().gap_2();
         for (i, s) in suggestions.iter().enumerate() {
             let add_id = s.id.clone();
             let skip_id = s.id.clone();
-            let entity_add = self.entity.clone();
-            let entity_skip = self.entity.clone();
             list = list.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .py_1()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(rgba(palette.raised_bg))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(150.))
                             .text_sm()
-                            .text_color(rgba(theme::ROW_TEXT))
+                            .text_color(rgba(palette.row_text))
                             .child(s.started_text.clone()),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(90.))
-                            .text_color(rgba(theme::ACCENT))
+                            .w(px(80.))
+                            .text_color(rgba(palette.accent))
                             .child(s.duration_text.clone()),
                     )
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_color(rgba(theme::BODY_TEXT))
+                            .text_color(rgba(palette.body_text))
                             .child(s.title.clone()),
                     )
-                    .child(
-                        div()
-                            .id(ElementId::from(("suggest-add", i as u64)))
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgba(theme::ACTION))
-                            .text_color(rgba(theme::SELECTED_TEXT))
-                            .cursor_pointer()
-                            .child("add")
-                            .on_click(move |_ev, _window, cx| {
-                                if let Some(entity) = entity_add.clone() {
-                                    let id = add_id.clone();
-                                    entity.update(cx, |view, cx| {
-                                        view.send(Action::ConfirmSuggestion(id));
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::from(("suggest-skip", i as u64)))
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgba(theme::NEUTRAL_BUTTON_BG))
-                            .text_color(rgba(theme::BODY_TEXT))
-                            .cursor_pointer()
-                            .child("skip")
-                            .on_click(move |_ev, _window, cx| {
-                                if let Some(entity) = entity_skip.clone() {
-                                    let id = skip_id.clone();
-                                    entity.update(cx, |view, cx| {
-                                        view.send(Action::DismissSuggestion(id));
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    ),
+                    .child(icon_button(
+                        ElementId::from(("suggest-add", i as u64)),
+                        Icon::Check,
+                        rgba(palette.action),
+                        rgba(palette.on_action_text),
+                        rgba(palette.action),
+                        self.entity.clone(),
+                        move |view| view.send(Action::ConfirmSuggestion(add_id.clone())),
+                    ))
+                    .child(ghost_icon_button(
+                        ElementId::from(("suggest-skip", i as u64)),
+                        Icon::Close,
+                        14.0,
+                        rgba(palette.muted_text),
+                        palette,
+                        self.entity.clone(),
+                        move |view| view.send(Action::DismissSuggestion(skip_id.clone())),
+                    )),
             );
         }
-        let entity = self.entity.clone();
-        div()
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_6()
-                    .pt_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(theme::MUTED_TEXT))
-                            .child("FROM YOUR CALENDARS"),
-                    )
-                    .child(
-                        div()
-                            .id("suggestions-refresh")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .text_color(rgba(theme::ACCENT))
-                            .cursor_pointer()
-                            .child("refresh")
-                            .on_click(move |_ev, _window, cx| {
-                                if let Some(entity) = entity.clone() {
-                                    entity.update(cx, |view, cx| {
-                                        view.send(Action::RefreshSources { id: None });
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    ),
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgba(palette.muted_text))
+                    .child(icon(Icon::Calendar, 14.0, rgba(palette.muted_text)))
+                    .child("CALENDAR"),
             )
-            .child(div().px_6().child(list))
+            .child(ghost_icon_button(
+                ElementId::from("suggestions-refresh"),
+                Icon::Refresh,
+                14.0,
+                rgba(palette.accent),
+                palette,
+                self.entity.clone(),
+                |view| view.send(Action::RefreshSources { id: None }),
+            ));
+
+        section_card(palette)
+            .child(header)
+            .child(list)
             .into_any_element()
     }
 
@@ -270,190 +358,132 @@ impl TimetrackView {
         ElementId::from((ElementId::from(kind), source_id.to_string()))
     }
 
-    /// Registered external sources (#153).
-    fn render_sources(&self, sources: &[SourceRowVm]) -> impl IntoElement {
-        let mut list = div().flex().flex_col();
-        if sources.is_empty() {
+    fn render_week_by_project(
+        &self,
+        projects: &[ProjectRowVm],
+        resolved_theme: ResolvedTheme,
+        palette: &Palette,
+    ) -> impl IntoElement {
+        let mut list = div().flex().flex_col().gap_2p5();
+        if projects.is_empty() {
             list = list.child(
                 div()
-                    .py_2()
-                    .text_color(rgba(theme::HINT_TEXT))
-                    .child("No sources yet — add one to suggest calendar events."),
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgba(palette.hint_text))
+                    .child("No projects yet"),
             );
         }
-        for src in sources {
-            let edit_id = src.id.clone();
-            let refresh_id = src.id.clone();
-            let remove_id = src.id.clone();
-            let entity_edit = self.entity.clone();
-            let entity_refresh = self.entity.clone();
-            let entity_remove = self.entity.clone();
-            let credential = src.caldav_credential.map(|has_credential| {
-                div()
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(rgba(if has_credential {
-                        theme::MUTED_TEXT
-                    } else {
-                        theme::WARNING
-                    }))
-                    .child(if has_credential {
-                        "credential set"
-                    } else {
-                        "no credential"
-                    })
-            });
+        for row in projects {
+            let pid = row.id.clone();
+            let style = project_badge_style(row.colour, resolved_theme, palette);
             list = list.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .py_1()
+                    .py_0p5()
+                    .child(div().flex_1().min_w_0().child(project_pill(
+                        Self::source_button_id("home-project", &row.id),
+                        row.name.clone(),
+                        row.colour,
+                        resolved_theme,
+                        palette,
+                        self.entity.clone(),
+                        Some(Box::new(move |view| view.open_recolour_prompt(&pid))),
+                    )))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(130.))
-                            .truncate()
-                            .text_color(rgba(theme::STRONG_TEXT))
-                            .child(src.label.clone()),
+                            .w(px(PROJECT_BAR_TRACK_PX))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgba(palette.raised_bg))
+                            .child(
+                                div()
+                                    .w(px(row.bar_width_px))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(style.bar),
+                            ),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(70.))
-                            .text_sm()
-                            .text_color(rgba(theme::MUTED_TEXT))
-                            .child(src.kind.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgba(theme::ROW_TEXT))
-                            .child(src.locator.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(130.))
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgba(theme::MUTED_TEXT))
-                            .child(src.mapping.clone()),
-                    )
-                    .when_some(credential, |el, badge| el.child(badge))
-                    .child(
-                        div()
-                            .id(Self::source_button_id("edit-source", &src.id))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgba(theme::NEUTRAL_BUTTON_BG))
-                            .text_color(rgba(theme::BODY_TEXT))
-                            .cursor_pointer()
-                            .child("edit")
-                            .on_click(move |_ev, _window, cx| {
-                                if let Some(entity) = entity_edit.clone() {
-                                    let id = edit_id.clone();
-                                    entity.update(cx, |view, cx| {
-                                        view.open_source_edit(&id);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(Self::source_button_id("refresh-source", &src.id))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgba(theme::NEUTRAL_BUTTON_BG))
-                            .text_color(rgba(theme::BODY_TEXT))
-                            .cursor_pointer()
-                            .child("refresh")
-                            .on_click(move |_ev, _window, cx| {
-                                if let Some(entity) = entity_refresh.clone() {
-                                    let id = refresh_id.clone();
-                                    entity.update(cx, |view, cx| {
-                                        view.send(Action::RefreshSources { id: Some(id) });
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(Self::source_button_id("remove-source", &src.id))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgba(theme::NEUTRAL_BUTTON_BG))
-                            .text_color(rgba(theme::DANGER))
-                            .cursor_pointer()
-                            .child("remove")
-                            .on_click(move |_ev, _window, cx| {
-                                if let Some(entity) = entity_remove.clone() {
-                                    let id = remove_id.clone();
-                                    entity.update(cx, |view, cx| {
-                                        view.open_source_remove_confirm(&id);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
+                            .w(px(86.))
+                            .text_color(rgba(palette.strong_text))
+                            .child(row.duration_text.clone()),
                     ),
             );
         }
-        let entity = self.entity.clone();
-        div()
+
+        section_card(palette)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_6()
-                    .pt_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(theme::MUTED_TEXT))
-                            .child("SOURCES"),
-                    )
-                    .child(
-                        div()
-                            .id("add-source")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .text_color(rgba(theme::ACCENT))
-                            .cursor_pointer()
-                            .child("add source")
-                            .on_click(move |_ev, _window, cx| {
-                                if let Some(entity) = entity.clone() {
-                                    entity.update(cx, |view, cx| {
-                                        view.open_source_dialog();
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    ),
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgba(palette.muted_text))
+                    .child(icon(Icon::Projects, 14.0, rgba(palette.muted_text)))
+                    .child("THIS WEEK"),
             )
-            .child(div().px_6().child(list))
-            .into_any_element()
+            .child(list)
     }
 
-    /// Recent entries.
-    fn render_entries(&self, vm: &HomeViewModel) -> impl IntoElement {
+    /// Recent entries card.
+    fn render_entries(
+        &self,
+        vm: &HomeViewModel,
+        resolved_theme: ResolvedTheme,
+        palette: &Palette,
+    ) -> impl IntoElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgba(palette.muted_text))
+                    .child(icon(Icon::Clock, 14.0, rgba(palette.muted_text)))
+                    .child("RECENT"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(ghost_icon_button(
+                        ElementId::from("home-search-entries"),
+                        Icon::Search,
+                        14.0,
+                        rgba(palette.muted_text),
+                        palette,
+                        self.entity.clone(),
+                        |view| view.entry_filter.editing = true,
+                    ))
+                    .child(ghost_icon_button(
+                        ElementId::from("home-header-add"),
+                        Icon::Plus,
+                        14.0,
+                        rgba(palette.accent),
+                        palette,
+                        self.entity.clone(),
+                        |view| view.open_new_dialog(),
+                    )),
+            );
+
         let load_more = vm.load_more_label.as_ref().map(|label| {
             let entity = self.entity.clone();
             div()
                 .id("load-more-entries")
-                .px_6()
-                .py_2()
+                .pt_2()
                 .text_sm()
-                .text_color(rgba(theme::ACCENT))
+                .text_color(rgba(palette.accent))
                 .cursor_pointer()
                 .child(label.clone())
                 .on_click(move |_ev, _window, cx| {
@@ -466,149 +496,93 @@ impl TimetrackView {
                 })
         });
 
+        let mut card = section_card(palette).child(header);
+        if let Some(filter) = vm.filter_line.as_deref() {
+            card = card.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgba(palette.raised_bg))
+                    .text_sm()
+                    .text_color(rgba(palette.muted_text))
+                    .child(filter.to_string()),
+            );
+        }
+
         if vm.entries.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
+            return card
                 .child(
                     div()
-                        .px_6()
-                        .py_3()
-                        .text_color(rgba(theme::HINT_TEXT))
+                        .py_2()
+                        .text_sm()
+                        .text_color(rgba(palette.hint_text))
                         .child(vm.empty_entries_message),
                 )
                 .when_some(load_more, |el, btn| el.child(btn))
                 .into_any_element();
         }
 
-        let rows = vm.entries.iter().map(render_entry_row);
+        let rows = vm
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| render_entry_row(idx, row, resolved_theme, palette));
 
-        div()
-            .px_6()
-            .pt_2()
-            .pb_1()
-            .text_sm()
-            .text_color(rgba(theme::MUTED_TEXT))
-            .child("RECENT ENTRIES  (+ = QUICK ADD)")
-            .child(div().flex().flex_col().children(rows))
+        card.child(div().flex().flex_col().gap_1().children(rows))
             .when_some(load_more, |el, btn| el.child(btn))
             .into_any_element()
     }
 }
 
-fn render_week_by_project(projects: &[ProjectRowVm]) -> impl IntoElement {
-    let mut list = div().flex().flex_col();
-    if projects.is_empty() {
-        list = list.child(
-            div()
-                .py_2()
-                .text_color(rgba(theme::HINT_TEXT))
-                .child("No projects yet — add one on the Projects tab."),
-        );
-    }
-    for row in projects {
-        list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .py_1()
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_color(rgba(theme::STRONG_TEXT))
-                        .child(row.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(PROJECT_BAR_TRACK_PX))
-                        .h(px(8.))
-                        .rounded_md()
-                        .bg(rgba(theme::RAISED_BG))
-                        .child(
-                            div()
-                                .w(px(row.bar_width_px))
-                                .h_full()
-                                .rounded_md()
-                                .bg(rgba(theme::ACCENT)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(110.))
-                        .text_color(rgba(theme::ACCENT))
-                        .child(row.duration_text.clone()),
-                ),
-        );
-    }
-
-    div()
-        .child(
-            div()
-                .px_6()
-                .pt_2()
-                .text_sm()
-                .text_color(rgba(theme::MUTED_TEXT))
-                .child("THIS WEEK BY PROJECT"),
-        )
-        .child(div().px_6().child(list))
-}
-
-fn render_filter(filter_line: Option<&str>) -> impl IntoElement {
-    let Some(text) = filter_line else {
-        return div().into_any_element();
-    };
-    div()
-        .px_6()
-        .py_1()
-        .text_sm()
-        .text_color(rgba(theme::MUTED_TEXT))
-        .child(text.to_string())
-        .into_any_element()
-}
-
-fn render_entry_row(row: &EntryRowVm) -> impl IntoElement {
+fn render_entry_row(
+    idx: usize,
+    row: &EntryRowVm,
+    resolved_theme: ResolvedTheme,
+    palette: &Palette,
+) -> impl IntoElement {
+    let hover_bg = rgba(palette.hover_bg);
     div()
         .flex()
         .items_center()
         .gap_3()
-        .px_6()
-        .py_1()
+        .px_2p5()
+        .py_1p5()
+        .rounded_lg()
         .bg(if row.selected {
-            rgba(theme::RAISED_BG)
+            rgba(palette.raised_bg)
         } else {
-            rgba(theme::TRANSPARENT)
+            rgba(palette.transparent)
         })
+        .hover(move |s| s.bg(hover_bg))
         .child(
             div()
                 .flex_shrink_0()
-                .w_4()
-                .text_color(rgba(theme::ACTION))
+                .w_3()
+                .text_color(rgba(palette.action))
                 .child(if row.is_quick_add { "+" } else { " " }),
         )
         .child(
             div()
                 .flex_shrink_0()
-                .w(px(110.))
-                .text_color(rgba(theme::ACCENT))
+                .w(px(82.))
+                .text_color(rgba(palette.accent))
                 .child(row.duration_text.clone()),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(160.))
-                .truncate()
-                .text_color(rgba(theme::ROW_TEXT))
-                .child(row.project_name.clone()),
-        )
+        .child(project_pill(
+            ElementId::from(("entry-proj", idx as u64)),
+            row.project_name.clone(),
+            row.project_colour,
+            resolved_theme,
+            palette,
+            None,
+            None,
+        ))
         .child(
             div()
                 .flex_1()
                 .truncate()
-                .text_color(rgba(theme::BODY_TEXT))
+                .text_color(rgba(palette.body_text))
                 .child(row.label.clone()),
         )
 }
