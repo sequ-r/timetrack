@@ -8,12 +8,13 @@
 //! Wayland session diagnosis for the desktop client.
 //!
 //! The wire protocol itself (`wl_display`, `wl_registry`, `wl_surface`,
-//! `wl_buffer`, `wl_seat`, …) lives inside gpui's `WaylandClient` — see the
-//! `wayland` skill (`references/core-protocol.md`). This module covers the
-//! integration layer that is ours: which backend gpui will pick, whether the
-//! session environment actually supports it, and what to log when it does not.
+//! `wl_buffer`, `wl_seat`, …) lives inside gpui_platform_linux's
+//! `WaylandClient` — see the `wayland` skill (`references/core-protocol.md`).
+//! This module covers the integration layer that is ours: which backend gpui
+//! will pick, whether the session environment actually supports it, and what
+//! to log when it does not.
 //!
-//! It mirrors gpui 0.2.2's `guess_compositor` exactly: a non-empty
+//! It mirrors gpui 0.3.0's `guess_compositor` exactly: a non-empty
 //! `WAYLAND_DISPLAY` selects Wayland, otherwise a non-empty `DISPLAY`
 //! selects X11, otherwise gpui runs headless and no window appears. The
 //! value of `WAYLAND_DISPLAY` is never interpreted here beyond
@@ -157,7 +158,7 @@ fn socket_path_of(runtime_dir: Option<&str>, wayland_display: Option<&str>) -> O
 
 /// Log the session once at startup: which backend gpui will pick plus any
 /// diagnosis. Never panics and never touches the bus or gpui — call before
-/// `Application::new()`.
+/// `gpui_platform::application()`.
 pub fn log_startup() {
     let info = SessionInfo::from_env();
     let socket_exists = info
@@ -204,7 +205,7 @@ mod tests {
 
     #[test]
     fn wayland_wins_over_x11_and_neither_is_headless() {
-        // Mirrors gpui 0.2.2 `guess_compositor`: presence plus non-emptiness,
+        // Mirrors gpui 0.3.0 `guess_compositor`: presence plus non-emptiness,
         // Wayland first.
         assert_eq!(backend_of(true, true), "Wayland");
         assert_eq!(backend_of(true, false), "Wayland");

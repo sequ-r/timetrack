@@ -29,6 +29,12 @@ timetrack-core = { workspace = true }
 timetrack-proto = { workspace = true }
 timetrack-update = { workspace = true }
 gpui = { workspace = true }
+# Selects the platform backend for the target and builds the real
+# `Application`; gpui 0.3.0's core has no backend of its own. Default
+# features already include both Linux backends (Wayland and X11). The
+# `font-kit` feature is macOS's text system: without it the backend runs
+# but renders no text, and it is not in gpui_platform's defaults.
+gpui_platform = { workspace = true, features = ["font-kit"] }
 anyhow = { workspace = true }
 async-io = { workspace = true }
 # ashpd 0.13's `Uri` is a plain string wrapper where 0.11's carried

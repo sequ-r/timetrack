@@ -44,8 +44,8 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Style, UTF16Selection, Window, point, relative,
+    EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, LayoutId, Pixels, Style,
+    UTF16Selection, Window, point, relative,
 };
 
 use super::TimetrackView;
@@ -339,14 +339,6 @@ pub(crate) struct ImeRoot {
 impl ImeRoot {
     pub(crate) fn wrap(child: AnyElement, view: Entity<TimetrackView>, focus: FocusHandle) -> Self {
         ImeRoot { child, view, focus }
-    }
-}
-
-impl IntoElement for ImeRoot {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

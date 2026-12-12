@@ -14,7 +14,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+# gpui 0.3.0 calls str::trim_prefix_suffix (stable in 1.100), so the
+# workspace floor moves with it.
+rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/sequ-r/timetrack"
 
@@ -35,10 +37,10 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # at all: the AppImage update check and .ics URL fetches (§19). Both run
 # off any async executor; no tokio (see the zbus note below).
 ureq = "3"
-# Our crates are on zbus 6; gpui and ashpd still pull zbus 5, so the two
-# majors coexist in the tree and meet only on the wire. Feature choices
-# here no longer reach gpui's copy, which keeps its own "async-io" backend
-# (the zbus 5 arrangement this comment used to describe).
+# Our crates are on zbus 6, as are gpui 0.3.0's Linux backend and ashpd;
+# only the tray's ksni 0.3 and the service's keyring (secret-service 5.2)
+# still pull zbus 5. The two majors coexist in the tree and meet only on
+# the wire.
 #
 # zbus 6 has no backend feature to pick: a connection runs on zruntime
 # (`default-rt`), making progress on threads inside its `block_on` and on
@@ -67,17 +69,13 @@ anyhow = "1"
 # stays randomness-free behind its `Ids` trait.
 uuid = { version = "1", features = ["v4"] }
 
-# Upstream gpui, as published from Zed. The community fork (gpui-ce) was only
-# ever needed because the published crate carried no platform backend and had
-# to be paired with a separate gpui_platform crate pinned to the same git rev.
-# 0.2.2 ships the backends behind its default features -- font-kit, wayland and
-# x11 -- so a single crates.io dependency replaces both of those.
-gpui = "0.2.2"
-# The lockfile holds libc at 0.2.189: 0.2.190 removed `ENOATTR` on Linux,
-# which xattr 0.2.3 (gpui -> gpui_http_client -> zed-async-tar) still
-# references. Re-pinning after a lockfile update looks like:
-#   cargo update -p libc --precise 0.2.189
-# Lift this when gpui's tree moves off xattr 0.2.3.
+# Upstream gpui, now published from its own zed-industries/gpui repository.
+# 0.3.0 splits the platform backends out again: `gpui` itself is the
+# renderer-agnostic core, and the `gpui_platform` selector crate picks the
+# backend for the target and constructs the `Application`. See the GUI's
+# manifest for that dependency; the two are versioned in lockstep.
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
 # StatusNotifierItem tray (issue #4 spike: async-io only -- never enable the
 # default tokio feature, or ksni fails to compile by design and zbus would
 # gain the tokio backend this workspace deliberately avoids).

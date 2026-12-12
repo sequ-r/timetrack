@@ -32,7 +32,7 @@ See [Running](#running) for the terminal and tray modes, and
 
 ```
   timetrack-gui (AppImage)          timetrack (CLI, in the AppImage)        timetrack-tray (in the AppImage)
-  gpui 0.2.2, 3 tabs               one-shot commands only (§18)      SNI item: week-total tooltip,
+  gpui 0.3.0, 3 tabs               one-shot commands only (§18)      SNI item: week-total tooltip,
                                                                             per-project quick-add/undo/delete
         |                                  |                                   |
         +--- local socket (typed contract, §16) --+
@@ -83,7 +83,8 @@ directory.
 
 ## Building
 
-Requires Rust 1.99 or newer (the crates are edition 2024).
+Requires Rust 1.100 or newer (the crates are edition 2024; gpui 0.3.0
+uses APIs stabilized in 1.100).
 
 ```sh
 cargo build --release

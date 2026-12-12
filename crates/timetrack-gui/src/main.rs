@@ -7,11 +7,11 @@
 
 //! The TimeTrack desktop client, built on gpui.
 //!
-//! The entry point is `Application::new()`, which picks the platform for the
-//! compositor it finds. That is only true of upstream gpui: the community fork
-//! (gpui-ce) kept its backend in a separate `gpui_platform` crate and had no
-//! `Application::new` at all. See the workspace manifest for the rest of the
-//! migration.
+//! The entry point is `gpui_platform::application()`, which picks the
+//! backend for the target and the compositor it finds. gpui 0.3.0's core no
+//! longer carries a platform, so `gpui::Application::with_platform` needs the
+//! selector crate to construct one. See the workspace manifest for the
+//! version pairing.
 //!
 //! The bus connection deliberately lives on a dedicated thread with its own
 //! async-io runtime (see `app.rs`); nothing bus-related is driven from a gpui
@@ -23,7 +23,7 @@ mod session;
 
 use app::TimetrackView;
 use gpui::{
-    App, AppContext, Application, Bounds, WindowBackgroundAppearance, WindowBounds,
+    App, AppContext, Bounds, TaskExt as _, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, px, size,
 };
 
@@ -33,12 +33,14 @@ fn main() {
     // only — the backend choice itself stays inside gpui's `guess_compositor`
     // (non-empty WAYLAND_DISPLAY wins, then DISPLAY, else headless).
     session::log_startup();
-    Application::new().run(|cx: &mut App| {
+    gpui_platform::application().run(|cx: &mut App| {
         // Tall enough for the 72px week total plus the quick-add row, the
         // per-project list and a few recent entries, without scrolling to
         // reach the buttons.
         let bounds = Bounds::centered(None, size(px(760.), px(720.)), cx);
-        let _ = cx.open_window(
+        // Opening is async in 0.3.0; dropping the task would cancel the
+        // request, so detach it and log any failure instead.
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // No system title bar: the minimize, maximize and close
@@ -60,6 +62,7 @@ fn main() {
                 window.set_window_title("TimeTrack");
                 cx.new(TimetrackView::new)
             },
-        );
+        )
+        .detach_and_log_err(cx);
     });
 }

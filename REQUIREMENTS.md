@@ -84,7 +84,8 @@ A version field is added now so a future migration has something to branch on.
 ratatui half is superseded by §18: the TUI is removed and the terminal
 client is one-shot CLI commands only.)* (Originally
 gpui-ce, the community fork, because the published gpui crate carried no
-platform backend; upstream 0.2.2 ships one, so the GUI is on upstream gpui.)
+platform backend; upstream 0.2.2 shipped one, and 0.3.0 keeps the backend
+in the `gpui_platform` selector crate, so the GUI is on upstream gpui.)
 
 ### v2 decisions (settled with the author; detail in §16–§20)
 

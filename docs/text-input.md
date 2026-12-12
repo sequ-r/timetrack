@@ -106,7 +106,7 @@ word selection and triple-click line selection are not implemented.
 ## What still needs a live desktop to confirm
 
 Unit tests cannot observe the platform half. Each of these was reasoned
-from gpui 0.2.2's API but wants one manual pass on a real GNOME Wayland
+from gpui 0.3.0's API but wants one manual pass on a real GNOME Wayland
 and X11 session after release: Ctrl+V pasting non-ASCII text, the
 clipboard surviving our window losing focus, and dead-key behaviour.
 The failure mode if any of them differs is small: clipboard chords do

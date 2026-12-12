@@ -2413,7 +2413,7 @@ impl Render for TimetrackView {
         // back -- gpui dispatches key events along the ancestor path of the
         // focused node only, and there is no other node to fall back to.
         if !self.focus.is_focused(window) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
 
         let this = cx.entity();
