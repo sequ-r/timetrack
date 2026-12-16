@@ -25,7 +25,7 @@ use super::state::{EntryFilter, display_tz, newest_quick_add, show_connecting, s
 use super::status::StatusKind;
 use super::testsupport::*;
 use timetrack_core::QUICK_ADD_MS;
-use timetrack_proto::{EntrySource, Snapshot};
+use timetrack_proto::{EntrySource, ProjectView, Snapshot};
 
 #[test]
 fn quick_add_buckets_are_5_15_30_60() {
@@ -40,26 +40,78 @@ fn no_running_state_survives_anywhere() {
     // Verify a populated snapshot's serialized JSON carries no `running`
     // key anywhere and every entry has a concrete `ended_at: i64`.
     let snap = Snapshot {
-        projects: vec![project("p1", "Work")],
-        entries: vec![entry("e1", EntrySource::Manual, 1_000)],
-        total_entries: 1,
+        projects: vec![
+            project("p1", "Work"),
+            ProjectView {
+                id: "p2".into(),
+                name: "Home".into(),
+                colour: Some(0x2ea043),
+                archived: true,
+            },
+        ],
+        entries: vec![
+            entry("e1", EntrySource::Manual, 1_000),
+            entry("e2", EntrySource::QuickAdd, 2_000),
+            entry("e3", EntrySource::External, 3_000),
+        ],
+        total_entries: 3,
         ..Default::default()
     };
-    assert!(!snap.entries.is_empty());
-    let _: i64 = snap.entries[0].ended_at;
-
     let serialized = serde_json::to_value(&snap).expect("snapshot serializes");
+    fn find_key(value: &serde_json::Value, key: &str) -> Vec<String> {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut found: Vec<String> = map
+                    .iter()
+                    .filter(|(k, _)| k.as_str() == key)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for child in map.values() {
+                    found.extend(find_key(child, key));
+                }
+                found
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().flat_map(|item| find_key(item, key)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+    let running = find_key(&serialized, "running");
     assert!(
-        serialized.get("running").is_none(),
-        "snapshot JSON must not carry a `running` key: {serialized}"
+        running.is_empty(),
+        "snapshot JSON must carry no `running` key anywhere: {running:?} in {serialized}"
     );
-    let entry_obj = serialized["entries"][0]
-        .as_object()
-        .expect("serialized entry is a JSON object");
-    assert!(
-        !entry_obj.contains_key("running"),
-        "entry JSON must not carry a `running` key: {entry_obj:?}"
-    );
+    let entries = serialized["entries"]
+        .as_array()
+        .expect("serialized entries are an array");
+    assert_eq!(entries.len(), 3);
+    for entry_obj in entries {
+        let obj = entry_obj
+            .as_object()
+            .expect("serialized entry is an object");
+        assert!(
+            !obj.contains_key("running"),
+            "entry JSON must not carry a `running` key: {obj:?}"
+        );
+        assert!(
+            obj.get("ended_at").and_then(|v| v.as_i64()).is_some(),
+            "every serialized entry must carry a concrete i64 ended_at: {obj:?}"
+        );
+    }
+    let projects = serialized["projects"]
+        .as_array()
+        .expect("serialized projects are an array");
+    assert_eq!(projects.len(), 2);
+    for project_obj in projects {
+        let obj = project_obj
+            .as_object()
+            .expect("serialized project is an object");
+        assert!(
+            !obj.contains_key("running"),
+            "project JSON must not carry a `running` key: {obj:?}"
+        );
+    }
 }
 
 #[test]
@@ -128,53 +180,147 @@ fn is_connection_notice_check(kind: StatusKind) -> bool {
 #[test]
 fn active_modal_variants_have_distinct_kinds_and_consistent_text_routing() {
     let modals = vec![
-        ActiveModal::Entry(EntryDialog::new("p1".into(), "Work".into())),
-        ActiveModal::Project(ProjectPrompt {
-            edit_id: None,
-            name: "Work".into(),
-            caret: Default::default(),
-            error: None,
-        }),
-        ActiveModal::Split(SplitPrompt {
-            entry_id: "e1".into(),
-            started_at: 0,
-            ended_at: 60_000,
-            at: "-10".into(),
-            caret: Default::default(),
-            error: None,
-        }),
-        ActiveModal::Source(SourceDialog::new(vec![])),
-        ActiveModal::Sync(SyncDialog::new(SyncMode::Create)),
-        ActiveModal::Merge(MergeConfirm {
-            ids: vec!["e1".into()],
-            summary: String::new(),
-        }),
-        ActiveModal::Delete(DeleteConfirm {
-            id: "e1".into(),
-            summary: String::new(),
-        }),
-        ActiveModal::Recolour(RecolourPrompt::new("p1".into(), "Work".into(), None)),
-        ActiveModal::DeleteProject(DeleteProjectConfirm {
-            id: "p1".into(),
-            summary: String::new(),
-        }),
-        ActiveModal::SourceRemove(SourceRemoveConfirm {
-            id: "s1".into(),
-            summary: String::new(),
-        }),
-        ActiveModal::SyncCode(SyncCodeDialog {
-            code: "CODE".into(),
-            rotated: false,
-            copied: false,
-        }),
-        ActiveModal::SyncUnpair(SyncUnpairConfirm {
-            summary: String::new(),
-        }),
+        (
+            ActiveModal::Entry(EntryDialog::new("p1".into(), "Work".into())),
+            "Entry",
+            Some("type to edit · tab next field · enter save · esc cancel"),
+        ),
+        (
+            ActiveModal::Project(ProjectPrompt {
+                edit_id: None,
+                name: "Work".into(),
+                caret: Default::default(),
+                error: None,
+            }),
+            "Project",
+            Some("type a name · enter save · esc cancel"),
+        ),
+        (
+            ActiveModal::Split(SplitPrompt {
+                entry_id: "e1".into(),
+                started_at: 0,
+                ended_at: 60_000,
+                at: "-10".into(),
+                caret: Default::default(),
+                error: None,
+            }),
+            "Split",
+            Some("type a moment · enter split · esc cancel"),
+        ),
+        (
+            ActiveModal::Source(SourceDialog::new(vec![])),
+            "Source",
+            Some(
+                "type to edit · tab next field · h/l cycle kind and project · enter save · esc cancel",
+            ),
+        ),
+        (
+            ActiveModal::Sync(SyncDialog::new(SyncMode::Create)),
+            "Sync",
+            Some(
+                "type to edit · tab next field · h/l switch mode · enter enable sync · esc cancel",
+            ),
+        ),
+        (
+            ActiveModal::Merge(MergeConfirm {
+                ids: vec!["e1".into(), "e2".into()],
+                summary: String::new(),
+            }),
+            "Merge",
+            Some("m to confirm the merge · esc to cancel"),
+        ),
+        (
+            ActiveModal::Delete(DeleteConfirm {
+                id: "e1".into(),
+                summary: String::new(),
+            }),
+            "Delete",
+            Some("d to confirm the delete · esc to cancel"),
+        ),
+        (
+            ActiveModal::Recolour(RecolourPrompt::new("p1".into(), "Work".into(), None)),
+            "Recolour",
+            None,
+        ),
+        (
+            ActiveModal::DeleteProject(DeleteProjectConfirm {
+                id: "p1".into(),
+                summary: String::new(),
+            }),
+            "DeleteProject",
+            None,
+        ),
+        (
+            ActiveModal::SourceRemove(SourceRemoveConfirm {
+                id: "s1".into(),
+                summary: String::new(),
+            }),
+            "SourceRemove",
+            Some("Confirm to remove the source · esc to cancel"),
+        ),
+        (
+            ActiveModal::SyncCode(SyncCodeDialog {
+                code: "CODE".into(),
+                rotated: false,
+                copied: false,
+            }),
+            "SyncCode",
+            Some("copy or note this pairing code · esc close"),
+        ),
+        (
+            ActiveModal::SyncUnpair(SyncUnpairConfirm {
+                summary: String::new(),
+            }),
+            "SyncUnpair",
+            Some("choose whether to delete this device's sync file · esc to cancel"),
+        ),
     ];
-    let mut kinds: Vec<&'static str> = modals.iter().map(ActiveModal::kind).collect();
+
+    let mut kinds: Vec<&'static str> = modals.iter().map(|(m, _, _)| m.kind()).collect();
+    for (modal, expected_kind, expected_hint) in &modals {
+        assert_eq!(modal.kind(), *expected_kind);
+        assert_eq!(
+            modal.footer_hint(),
+            *expected_hint,
+            "hint for {expected_kind}"
+        );
+    }
+    // Text-bearing dialogs route their focused field; confirmation-only
+    // modals must not claim a text field exists.
+    for (modal, kind, _) in &modals {
+        let has_text = routes_text(kind);
+        assert_eq!(
+            modal.focused_text().is_some(),
+            has_text,
+            "focused text routing for {kind}"
+        );
+        let mut clone = modal.clone();
+        assert_eq!(
+            clone.focused_text_mut().is_some(),
+            has_text,
+            "mutable focused text routing for {kind}"
+        );
+    }
     kinds.sort_unstable();
-    kinds.dedup();
-    assert_eq!(kinds.len(), 12);
+    let expected = [
+        "Delete",
+        "DeleteProject",
+        "Entry",
+        "Merge",
+        "Project",
+        "Recolour",
+        "Source",
+        "SourceRemove",
+        "Split",
+        "Sync",
+        "SyncCode",
+        "SyncUnpair",
+    ];
+    assert_eq!(kinds, expected);
+}
+
+fn routes_text(kind: &str) -> bool {
+    matches!(kind, "Entry" | "Project" | "Split" | "Source" | "Sync")
 }
 
 #[test]

@@ -44,13 +44,19 @@ impl SessionInfo {
     /// server on `DISPLAY`), and it matches gpui's own
     /// `is_some_and(|v| !v.is_empty())` check.
     pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Parse a session from an arbitrary variable lookup. `from_env` is one
+    /// line over this, so the empty-value rules are tested against the exact
+    /// path production uses rather than re-implemented in a test.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         Self {
-            session_type: non_empty("XDG_SESSION_TYPE"),
-            wayland_display: non_empty("WAYLAND_DISPLAY"),
-            display: non_empty("DISPLAY"),
-            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
-                .map(|v| v.to_string_lossy().into_owned()),
-            desktop: non_empty("XDG_CURRENT_DESKTOP"),
+            session_type: non_empty(lookup("XDG_SESSION_TYPE")),
+            wayland_display: non_empty(lookup("WAYLAND_DISPLAY")),
+            display: non_empty(lookup("DISPLAY")),
+            runtime_dir: lookup("XDG_RUNTIME_DIR"),
+            desktop: non_empty(lookup("XDG_CURRENT_DESKTOP")),
         }
     }
 
@@ -101,9 +107,8 @@ fn backend_of(wayland: bool, x11: bool) -> &'static str {
     }
 }
 
-fn non_empty(name: &str) -> Option<String> {
-    let value = std::env::var(name).ok()?;
-    (!value.is_empty()).then_some(value)
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
 }
 
 fn diagnose_impl(
@@ -220,17 +225,56 @@ mod tests {
         assert_eq!(info(None, None, None, None).backend(), "Headless");
     }
 
+    fn lookup(pairs: &[(&str, &str)]) -> SessionInfo {
+        SessionInfo::from_lookup(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        })
+    }
+
     #[test]
     fn empty_display_values_count_as_unset() {
         // `SessionInfo::from_env` drops empties so the smoke check's
-        // `WAYLAND_DISPLAY=` (Xvfb, no compositor) reads as X11, like gpui.
-        assert_eq!(backend_of(false, false), "Headless");
-        // The rule itself is presence-based; the emptiness filtering lives
-        // in `from_env`, pinned here by construction, not environment.
+        // `WAYLAND_DISPLAY=` (no compositor) reads as X11, like gpui.
+        let x11 = lookup(&[
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("WAYLAND_DISPLAY", ""),
+            ("DISPLAY", ":99"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]);
+        assert_eq!(x11.wayland_display, None);
+        assert_eq!(x11.display.as_deref(), Some(":99"));
+        assert_eq!(x11.backend(), "X11");
         assert!(
-            info(None, None, Some(":99"), Some("/run/user/1000"))
+            x11.diagnose(true)
+                .iter()
+                .any(|w| w.contains("WAYLAND_DISPLAY is unset")),
+            "an empty WAYLAND_DISPLAY counts as scrubbed, not as a live Wayland socket"
+        );
+
+        let headless = lookup(&[("WAYLAND_DISPLAY", ""), ("DISPLAY", "")]);
+        assert_eq!(headless.wayland_display, None);
+        assert_eq!(headless.display, None);
+        assert_eq!(headless.backend(), "Headless");
+        assert!(
+            headless
                 .diagnose(true)
-                .is_empty()
+                .iter()
+                .any(|w| w.contains("headless")),
+            "both empty displays mean headless, as gpui decides"
+        );
+
+        let wayland = lookup(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":99"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]);
+        assert_eq!(wayland.backend(), "Wayland");
+        assert_eq!(
+            wayland.socket_path().as_deref(),
+            Some("/run/user/1000/wayland-0")
         );
     }
 

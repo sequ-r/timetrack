@@ -27,10 +27,31 @@ pass=0; fail=0
 ok()   { pass=$((pass+1)); printf '  ok   %s\n' "$1"; return 0; }
 bad()  { fail=$((fail+1)); printf '  FAIL %s\n' "$1"; [ $# -gt 1 ] && printf '       %s\n' "$2"; return 0; }
 check(){ # check <desc> <expected> <actual>
-  if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected [$2] got [$3]"; fi
+  if [ -z "$2" ] && [ -n "$3" ]; then
+    bad "$1" "expected empty got [$3]"
+  elif [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected [$2] got [$3]"; fi
 }
 contains(){ # contains <desc> <needle> <haystack>
+  if [ -z "$2" ]; then
+    bad "$1" "test bug: an empty needle would pass vacuously"
+    return 0
+  fi
   case "$3" in *"$2"*) ok "$1";; *) bad "$1" "expected [$2] in [$(printf '%s' "$3" | head -3)]";; esac
+}
+refuses_with() { # refuses_with <desc> <needle> <output> <exit-code>
+  if [ "$4" -eq 0 ]; then
+    bad "$1" "exit 0 (expected refusal naming [$2]): $3"
+  elif [ -z "$2" ]; then
+    bad "$1" "test bug: an empty needle would pass vacuously"
+  else
+    case "$3" in *"$2"*) ok "$1";; *) bad "$1" "exit $4 but expected [$2] in [$3]";; esac
+  fi
+}
+refuses() { # refuses <desc> <needle> <command...>
+  local desc="$1" needle="$2"; shift 2
+  local out rc
+  out=$("$@" 2>&1); rc=$?
+  refuses_with "$desc" "$needle" "$out" "$rc"
 }
 
 # Entries created and removed so far, so the final counts can be asserted
@@ -41,18 +62,42 @@ created=0; removed=0
 UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
 # The entry id the CLI printed in parentheses.
-id_of() { printf '%s' "$1" | grep -oE "\($UUID\)" | tr -d '()'; }
+id_of() {
+  local id
+  id=$(printf '%s' "$1" | grep -oE "\($UUID\)" | tr -d '()' | head -1)
+  printf '%s' "${id:-missing-uuid}"
+}
 
 # The duration of a named entry. Matches the id as a whole field.
 duration_of() {
-  "$CLI" list | sed -nE "s/^.[[:space:]]+([0-9:]+)[[:space:]]+$1[[:space:]].*/\1/p"
+  local out
+  if ! out=$("$CLI" list 2>&1); then printf 'list-failed'; return; fi
+  if [ -z "${1:-}" ]; then printf 'missing-id'; return; fi
+  printf '%s\n' "$out" | sed -nE "s/^.[[:space:]]+([0-9:]+)[[:space:]]+$1[[:space:]].*/\1/p"
 }
 
-# How many entries are listed: one UUID per entry line.
-listed() { "$CLI" list | grep -cE "$UUID"; }
+# How many entries are listed: one UUID per entry line. A failed list is
+# reported loudly instead of looking like an empty store ("0").
+listed() {
+  local out
+  if ! out=$("$CLI" list 2>&1); then printf 'list-failed'; return; fi
+  printf '%s\n' "$out" | grep -cE "$UUID"
+}
 
-# The all-time total, as HH:MM:SS.
-total() { "$CLI" status | sed -nE 's/^all time:[[:space:]]+//p'; }
+# Total entries in the store, independent of the list page limit.
+total_entries() {
+  local out
+  if ! out=$("$CLI" snapshot 2>&1); then printf 'snapshot-failed'; return; fi
+  printf '%s\n' "$out" | sed -nE 's/.*"total_entries":([0-9]+).*/\1/p'
+}
+
+# The all-time total, as HH:MM:SS. A failed status is reported loudly rather
+# than becoming an empty string that could pass an equality check.
+total() {
+  local out
+  if ! out=$("$CLI" status 2>&1); then printf 'status-failed'; return; fi
+  printf '%s\n' "$out" | sed -nE 's/^all time:[[:space:]]+//p'
+}
 
 cleanup() {
   [ -n "${SVC_PID:-}" ] && kill "$SVC_PID" 2>/dev/null
@@ -132,16 +177,14 @@ echo "== the last project cannot be deleted =="
 # The service seeds one project, so right now it is the last one and the core
 # refuses to delete it. This runs before any other project exists, so the
 # refusal needs no cleanup and leaves the ids the later sections use untouched.
-out=$("$CLI" delete-project "General" 2>&1)
-contains "the last project cannot be deleted" "cannot delete the last project" "$out"
-"$CLI" delete-project "General" >/dev/null 2>&1 \
-  && bad "the refusal exits non-zero" "exit 0" || ok "the refusal exits non-zero"
+out=$("$CLI" delete-project "General" 2>&1); delete_rc=$?
+refuses_with "the last project cannot be deleted" "cannot delete the last project" "$out" "$delete_rc"
 
 echo
 echo "== projects =="
 out=$("$CLI" project "Work"); contains "create Work" "created project" "$out"
 WORK_ID=$(id_of "$out")
-out=$("$CLI" project "General" 2>&1); contains "duplicate name refused" "already exists" "$out"
+refuses "duplicate name refused" "already exists" "$CLI" project "General"
 out=$("$CLI" project "Home"); contains "create Home" "created project" "$out"
 HOME_ID=$(id_of "$out")
 # Ids are UUIDs (#148): every section below names projects through these
@@ -173,17 +216,17 @@ if "Renamed" not in ps:
     probs.append("Renamed missing")
 if ps.get("Renamed", {}).get("colour") != 0x2EA043:
     probs.append("Renamed not recoloured")
-print(";".join(probs))
+print("ok" if not probs else ";".join(probs))
 '); then
-  check "rename and recolour reached the snapshot" "" "$AGREE"
+  check "rename and recolour reached the snapshot" "ok" "$AGREE"
 else
   bad "rename and recolour reached the snapshot" "could not parse the snapshot"
 fi
-out=$("$CLI" rename p99 X 2>&1); contains "rename of an unknown id fails" "no project with id" "$out"
-out=$("$CLI" rename "$RENAME_ID" "" 2>&1); contains "blank rename refused" "cannot be blank" "$out"
-out=$("$CLI" rename "$RENAME_ID" Work 2>&1); contains "duplicate rename refused" "already exists" "$out"
-out=$("$CLI" recolour "$RENAME_ID" zzzzzz 2>&1); contains "bad hex refused" "RRGGBB" "$out"
-out=$("$CLI" recolour p99 2ea043 2>&1); contains "recolour of an unknown id fails" "no project with id" "$out"
+refuses "rename of an unknown id fails" "no project with id" "$CLI" rename p99 X
+refuses "blank rename refused" "cannot be blank" "$CLI" rename "$RENAME_ID" ""
+refuses "duplicate rename refused" "already exists" "$CLI" rename "$RENAME_ID" Work
+refuses "bad hex refused" "RRGGBB" "$CLI" recolour "$RENAME_ID" zzzzzz
+refuses "recolour of an unknown id fails" "no project with id" "$CLI" recolour p99 2ea043
 
 echo
 echo "== deleting a project =="
@@ -193,17 +236,15 @@ out=$("$CLI" project "Scratch"); contains "create Scratch" "created project" "$o
 out=$("$CLI" add -p Scratch -S -30 -E 0 -d "scratch"); SC=$(id_of "$out"); created=$((created+1))
 # A project that still has entries cannot be deleted, and the refusal says
 # why. The project survives it.
-out=$("$CLI" delete-project "Scratch" 2>&1)
-contains "a project with entries is refused" "still has entries" "$out"
-"$CLI" delete-project "Scratch" >/dev/null 2>&1 \
-  && bad "the refusal exits non-zero" "exit 0" || ok "the refusal exits non-zero"
+out=$("$CLI" delete-project "Scratch" 2>&1); scratch_rc=$?
+refuses_with "a project with entries is refused" "still has entries" "$out" "$scratch_rc"
 # The project survived the refusal: once its entry is gone the same command
 # deletes it.
 "$CLI" delete "$SC" >/dev/null; removed=$((removed+1))
 out=$("$CLI" delete-project "Scratch")
 contains "the scratch project is deleted" "deleted project Scratch" "$out"
 # And it is really gone.
-out=$("$CLI" delete-project "Scratch" 2>&1); contains "the deleted project is gone" "no project with id" "$out"
+refuses "the deleted project is gone" "no project with id" "$CLI" delete-project "Scratch"
 check "the scratch entry left nothing behind" "0" "$(listed)"
 
 echo
@@ -222,9 +263,9 @@ fi
 out=$("$CLI" set-project "$EE" Home)
 contains "entry moved projects" "moved $EE to Home ($HOME_ID)" "$out"
 contains "export shows the new project" "$EE,Home," "$("$CLI" export --scope all | grep -E "^$EE,")"
-out=$("$CLI" set-text e9999 "x" 2>&1); contains "set-text of an unknown id fails" "no entry with id" "$out"
-out=$("$CLI" set-project e9999 Work 2>&1); contains "set-project of an unknown entry fails" "no entry with id" "$out"
-out=$("$CLI" set-project "$EE" Nope 2>&1); contains "set-project onto an unknown project fails" "no project with id" "$out"
+refuses "set-text of an unknown id fails" "no entry with id" "$CLI" set-text e9999 "x"
+refuses "set-project of an unknown entry fails" "no entry with id" "$CLI" set-project e9999 Work
+refuses "set-project onto an unknown project fails" "no project with id" "$CLI" set-project "$EE" Nope
 "$CLI" delete "$EE" >/dev/null; removed=$((removed+1))
 check "scratch entry removed" "0" "$(listed)"
 # Archive by id, unarchive by name: the snapshot must show both
@@ -241,13 +282,13 @@ probs = []
 ps = {p["name"]: p for p in snap["projects"]}
 if ps.get("Home", {}).get("archived", True) is not False:
     probs.append("Home not unarchived")
-print(";".join(probs))
+print("ok" if not probs else ";".join(probs))
 '); then
-  check "unarchive restored the project" "" "$AGREE"
+  check "unarchive restored the project" "ok" "$AGREE"
 else
   bad "unarchive restored the project" "could not parse the snapshot"
 fi
-out=$("$CLI" unarchive p99 2>&1); contains "unarchive of an unknown id fails" "no project with id" "$out"
+refuses "unarchive of an unknown id fails" "no project with id" "$CLI" unarchive p99
 
 echo
 echo "== unambiguous id prefixes work like full ids (#148) =="
@@ -276,8 +317,7 @@ check "all-time is 1h" "01:00:00" "$(total)"
 echo
 echo "== a backwards interval is refused and stores nothing =="
 before=$(listed)
-out=$("$CLI" add -p Work -S -60 -E -300 -d "backwards" 2>&1)
-contains "backwards refused" "must not end before" "$out"
+refuses "backwards refused" "must not end before" "$CLI" add -p Work -S -60 -E -300 -d "backwards"
 check "nothing was written" "$before" "$(listed)"
 
 echo
@@ -302,8 +342,7 @@ contains "undo hint printed" "undo with" "$out"
 Q=$(id_of "$out"); created=$((created+1))
 check "quick-add is marked with +" "1" "$("$CLI" list | grep -cE "^\+ .* $Q ")"
 
-out=$("$CLI" quick -p Work -m 7 2>&1)
-contains "bad bucket refused" "quick add takes one of" "$out"
+refuses "bad bucket refused" "quick add takes one of" "$CLI" quick -p Work -m 7
 
 out=$("$CLI" undo "$Q")
 contains "undo removed it" "undid quick add" "$out"
@@ -313,8 +352,7 @@ check "undo removed exactly the 15m it added" "03:00:00" "$(total)"
 
 echo
 echo "== undo refuses a hand-entered entry =="
-out=$("$CLI" undo "$E1" 2>&1)
-contains "undo guard" "not created by a quick add" "$out"
+refuses "undo guard" "not created by a quick add" "$CLI" undo "$E1"
 "$CLI" list | grep -qE " $E1 " && ok "hand-entered entry survived undo" || bad "hand-entered entry survived undo" "it was deleted"
 
 echo
@@ -333,7 +371,7 @@ out=$("$CLI" delete "$E3")
 contains "deleted" "deleted" "$out"
 removed=$((removed+1))
 "$CLI" list | grep -qE " $E3 " && bad "deleted entry is gone" "still listed" || ok "deleted entry is gone"
-out=$("$CLI" delete "e9999" 2>&1); contains "deleting an unknown id fails" "no entry with id" "$out"
+refuses "deleting an unknown id fails" "no entry with id" "$CLI" delete "e9999"
 
 echo
 echo "== overlap is counted twice, by design =="
@@ -351,10 +389,16 @@ contains "status reports the month" "this month:" "$out"
 week=$(printf '%s' "$out" | sed -nE 's/^this week:[[:space:]]+([0-9:]+).*/\1/p')
 all=$(total)
 [ -n "$week" ] && ok "week total present ($week)" || bad "week total present" "empty"
-# A week is a subset of all time, so it can only be smaller or equal. Asserting
-# the relationship rather than an absolute value is what makes this safe to run
-# on any day of the week.
-if [ "$(printf '%s\n%s\n' "$week" "$all" | sort | head -1)" = "$week" ]; then
+if printf '%s' "$week" | grep -qE '^[0-9]+:[0-5][0-9]:[0-5][0-9]$' \
+  && printf '%s' "$all" | grep -qE '^[0-9]+:[0-5][0-9]:[0-5][0-9]$'; then
+  :
+else
+  bad "totals are HH:MM:SS" "week=$week all=$all"
+fi
+# A week is a subset of all time, so it can only be smaller or equal. Compare
+# seconds numerically, not strings, so crossing 100h cannot invert the order.
+hms_to_s() { printf '%s\n' "$1" | awk -F: '{print ($1*3600)+($2*60)+$3}'; }
+if [ -n "$week" ] && [ -n "$all" ] && [ "$(hms_to_s "$week")" -le "$(hms_to_s "$all")" ]; then
   ok "week total is within the all-time total"
 else
   bad "week total within all-time" "week=$week all=$all"
@@ -364,7 +408,8 @@ fi
 # holds days from last month -- so only the all-time bound is asserted.)
 month=$(printf '%s' "$out" | sed -nE 's/^this month:[[:space:]]+([0-9:]+).*/\1/p')
 [ -n "$month" ] && ok "month total present ($month)" || bad "month total present" "empty"
-if [ "$(printf '%s\n%s\n' "$month" "$all" | sort | head -1)" = "$month" ]; then
+if printf '%s' "$month" | grep -qE '^[0-9]+:[0-5][0-9]:[0-5][0-9]$' \
+  && [ -n "$all" ] && [ "$(hms_to_s "$month")" -le "$(hms_to_s "$all")" ]; then
   ok "month total is within the all-time total"
 else
   bad "month total within all-time" "month=$month all=$all"
@@ -415,17 +460,13 @@ check "overlapping merge dropped the 30m overlap" "51:00:00" "$(total)"
 echo
 echo "== split and merge refuse bad input without changing anything =="
 before=$(listed)
-out=$("$CLI" split "$E_SPLIT" --at 11:00 2>&1)
-contains "split outside the entry refused" "split point is outside" "$out"
-out=$("$CLI" split e9999 --at -90 2>&1)
-contains "split of an unknown id fails" "no entry with id" "$out"
-out=$("$CLI" merge "$E_SPLIT" --yes 2>&1)
-contains "merge needs two entries" "need two" "$out"
-out=$("$CLI" merge "$E_SPLIT" "$MOV" </dev/null 2>&1)
-contains "merge without --yes refuses off-terminal" "re-run with --yes" "$out"
+refuses "split outside the entry refused" "split point is outside" "$CLI" split "$E_SPLIT" --at 11:00
+refuses "split of an unknown id fails" "no entry with id" "$CLI" split e9999 --at -90
+refuses "merge needs two entries" "need two" "$CLI" merge "$E_SPLIT" --yes
+out=$("$CLI" merge "$E_SPLIT" "$MOV" </dev/null 2>&1); merge_rc=$?
+refuses_with "merge without --yes refuses off-terminal" "re-run with --yes" "$out" "$merge_rc"
 out=$("$CLI" quick -p Home -m 5); HX=$(id_of "$out"); created=$((created+1))
-out=$("$CLI" merge "$E_SPLIT" "$HX" --yes 2>&1)
-contains "merge across projects refused" "different projects" "$out"
+refuses "merge across projects refused" "different projects" "$CLI" merge "$E_SPLIT" "$HX" --yes
 "$CLI" delete "$HX" >/dev/null; removed=$((removed+1))
 check "refusals stored nothing" "$before" "$(listed)"
 check "counts still balance" "$((created-removed))" "$(listed)"
@@ -448,10 +489,7 @@ NEW=$(id_of "$out"); created=$((created+1))
 # Whole-field match on the full UUID.
 check "new id appears exactly once" "1" "$("$CLI" list | grep -cE " $NEW ")"
 # And the id is a fresh UUID (#148), not a restarted counter.
-case "$NEW" in
-  ????????-????-????-????-????????????) ok "new id is a UUID ($NEW)" ;;
-  *) bad "new id is a UUID" "got $NEW" ;;
-esac
+check "new id is a UUID ($NEW)" "1" "$(printf '%s' "$NEW" | grep -cE "^$UUID$")"
 
 echo
 echo "== a named timezone restarts cleanly and keeps every total =="
@@ -477,9 +515,11 @@ if snap.get("local_offset_ms") not in (3_600_000, 7_200_000):
     probs.append("offset %r is not a Rome offset" % snap.get("local_offset_ms"))
 if snap["all"]["total_ms"] != snap["total_ms"]:
     probs.append("aggregates disagree after the restart")
-print(";".join(probs))
+if snap["total_ms"] <= 0:
+    probs.append("restart lost the totals")
+print("ok" if not probs else ";".join(probs))
 '); then
-  check "the snapshot names its zone and agrees with itself" "" "$AGREE"
+  check "the snapshot names its zone and agrees with itself" "ok" "$AGREE"
 else
   bad "the snapshot names its zone and agrees with itself" "could not parse the snapshot"
 fi
@@ -527,11 +567,39 @@ check "the database is a SQLite file" "SQLite format 3" "$(head -c 15 "$WORK/sto
 echo
 echo "== CSV export writes a file with the spec columns =="
 "$CLI" export --scope all --out "$WORK/export.csv" >/dev/null
-contains "export header" "id,project,description,started_at,ended_at,duration_hms,duration_minutes,source,note" "$(head -1 "$WORK/export.csv")"
+check "export header" "id,project,description,started_at,ended_at,duration_hms,duration_minutes,source,note" "$(head -1 "$WORK/export.csv")"
 contains "export has a data row" "manual" "$(cat "$WORK/export.csv")"
-contains "export timestamps are ISO 8601" "T" "$(cat "$WORK/export.csv")"
-# Week and month scopes write the same shape, narrowed: neither may hold
-# more rows than the all-time export from the same store. (Week vs month
+if AGREE=$(python3 - "$WORK/export.csv" <<'PY'
+import csv, datetime, re, sys
+problems = []
+with open(sys.argv[1], newline="") as f:
+    rows = list(csv.DictReader(f))
+if not rows:
+    problems.append("no data rows")
+stamp = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+for idx, row in enumerate(rows, start=2):
+    for field in ("started_at", "ended_at"):
+        if not stamp.fullmatch(row.get(field, "")):
+            problems.append("row %d %s=%r not ISO 8601" % (idx, field, row.get(field)))
+    try:
+        start = datetime.datetime.fromisoformat(row["started_at"])
+        end = datetime.datetime.fromisoformat(row["ended_at"])
+        secs = int((end - start).total_seconds())
+        h, rem = divmod(secs, 3600)
+        m, s = divmod(rem, 60)
+        if row.get("duration_hms") != "%02d:%02d:%02d" % (h, m, s):
+            problems.append("row %d duration_hms mismatch" % idx)
+    except Exception as exc:
+        problems.append("row %d unparseable timestamps: %s" % (idx, exc))
+print("ok" if not problems else ";".join(problems))
+PY
+); then
+  check "export timestamps are ISO 8601 and durations agree" "ok" "$AGREE"
+else
+  bad "export timestamps are ISO 8601 and durations agree" "could not parse the CSV"
+fi
+# Week and month scopes write the same shape, narrowed: each must hold at
+# least one of the recent entries and no more than all-time. (Week vs month
 # has no fixed order -- a week straddling the 1st holds days from last
 # month -- so only the all-time bound is asserted.)
 "$CLI" export --scope week --out "$WORK/export-week.csv" >/dev/null
@@ -541,12 +609,13 @@ contains "month export header" "id,project,description,started_at,ended_at" "$(h
 all_rows=$(($(wc -l <"$WORK/export.csv") - 1))
 week_rows=$(($(wc -l <"$WORK/export-week.csv") - 1))
 month_rows=$(($(wc -l <"$WORK/export-month.csv") - 1))
-if [ "$week_rows" -le "$all_rows" ] && [ "$month_rows" -le "$all_rows" ]; then
-  ok "scoped exports narrow the rows (week $week_rows, month $month_rows, all $all_rows)"
+if [ "$all_rows" -gt 0 ] && [ "$week_rows" -gt 0 ] && [ "$month_rows" -gt 0 ] \
+  && [ "$week_rows" -le "$all_rows" ] && [ "$month_rows" -le "$all_rows" ]; then
+  ok "scoped exports narrow non-empty rows (week $week_rows, month $month_rows, all $all_rows)"
 else
-  bad "scoped exports narrow the rows" "week=$week_rows month=$month_rows all=$all_rows"
+  bad "scoped exports narrow non-empty rows" "week=$week_rows month=$month_rows all=$all_rows"
 fi
-out=$("$CLI" export --scope bogus 2>&1); contains "bad scope refused" "unknown export scope" "$out"
+refuses "bad scope refused" "unknown export scope" "$CLI" export --scope bogus
 # Chosen week/month via --at (ticket #24): 14 days back is always a different
 # ISO week from today and 40 days back always a different calendar month, in
 # any month, so these hold every day of the year. Kept entries, so `created`
@@ -572,10 +641,10 @@ else
   ok "current week excludes the old week"
 fi
 chosen_week_rows=$(($(wc -l <"$WORK/export-chosen-week.csv") - 1))
-if [ "$chosen_week_rows" -le "$all_rows" ]; then
-  ok "chosen week narrows all-time ($chosen_week_rows <= $all_rows)"
+if [ "$chosen_week_rows" -gt 0 ] && [ "$chosen_week_rows" -le "$all_rows" ]; then
+  ok "chosen week is non-empty and narrows all-time ($chosen_week_rows <= $all_rows)"
 else
-  bad "chosen week narrows all-time" "week=$chosen_week_rows all=$all_rows"
+  bad "chosen week is non-empty and narrows all-time" "week=$chosen_week_rows all=$all_rows"
 fi
 "$CLI" export --scope month --at "$OLD_MONTH_DAY" --out "$WORK/export-chosen-month.csv" >/dev/null
 contains "chosen month holds the old entry" "chosen-month-old" "$(cat "$WORK/export-chosen-month.csv")"
@@ -585,10 +654,10 @@ else
   ok "chosen month excludes this month"
 fi
 chosen_month_rows=$(($(wc -l <"$WORK/export-chosen-month.csv") - 1))
-if [ "$chosen_month_rows" -le "$all_rows" ]; then
-  ok "chosen month narrows all-time ($chosen_month_rows <= $all_rows)"
+if [ "$chosen_month_rows" -gt 0 ] && [ "$chosen_month_rows" -le "$all_rows" ]; then
+  ok "chosen month is non-empty and narrows all-time ($chosen_month_rows <= $all_rows)"
 else
-  bad "chosen month narrows all-time" "month=$chosen_month_rows all=$all_rows"
+  bad "chosen month is non-empty and narrows all-time" "month=$chosen_month_rows all=$all_rows"
 fi
 "$CLI" export --scope all --at "$OLD_MONTH_DAY" --out "$WORK/export-all-anchored.csv" >/dev/null
 "$CLI" export --scope all --out "$WORK/export-all-plain.csv" >/dev/null
@@ -603,9 +672,7 @@ contains "file export names the count" "exported " "$out"
 contains "file export names the scope and period" "(all time) to" "$out"
 contains "file export names the file" "export-said.csv" "$out"
 contains "old week spelling keeps working" "id,project" "$("$CLI" export --scope this-week | head -1)"
-out=$("$CLI" export --scope week --at bogus 2>&1); contains "bad anchor refused" "bogus" "$out"
-"$CLI" export --scope week --at bogus >/dev/null 2>&1 && bad "bad anchor exits non-zero" "exit 0" || ok "bad anchor exits non-zero"
-"$CLI" export --scope bogus >/dev/null 2>&1 && bad "bad scope exits non-zero" "exit 0" || ok "bad scope exits non-zero"
+refuses "bad anchor refused" "bogus" "$CLI" export --scope week --at bogus
 
 echo
 echo "== service aggregates agree on a large store =="
@@ -623,8 +690,14 @@ if AGREE=$(printf '%s' "$SNAP_JSON" | python3 -c '
 import json, sys
 snap = json.load(sys.stdin)
 probs = []
+if not snap["entries"]:
+    probs.append("snapshot carries no entries")
+if not snap["projects"]:
+    probs.append("snapshot carries no projects")
 if snap["all"]["total_ms"] != snap["total_ms"]:
     probs.append("all.total_ms != total_ms")
+if snap["total_ms"] <= 0:
+    probs.append("all-time total is not positive")
 if snap["all"]["entry_count"] != len(snap["entries"]):
     probs.append("all.entry_count != len(entries)")
 sums = {}
@@ -632,11 +705,13 @@ for e in snap["entries"]:
     sums[e["project_id"]] = sums.get(e["project_id"], 0) + max(0, e["ended_at"] - e["started_at"])
 if sums != snap["all"]["per_project"]:
     probs.append("per_project mismatch: %s vs %s" % (sums, snap["all"]["per_project"]))
-print(";".join(probs))
+if not sums:
+    probs.append("no per-project sums were checked")
+print("ok" if not probs else ";".join(probs))
 '); then
-  check "all-time aggregates agree with the entries" "" "$AGREE"
+  check "all-time aggregates agree with non-empty entries" "ok" "$AGREE"
 else
-  bad "all-time aggregates agree with the entries" "could not parse the snapshot"
+  bad "all-time aggregates agree with non-empty entries" "could not parse the snapshot"
 fi
 
 # Every mutation above landed in the one database beside the store path.
@@ -669,10 +744,11 @@ contains "old month call serves the current month" "id,project,description" "$(h
 compat_week_rows=$(($(wc -l <"$WORK/export-compat-week.csv") - 1))
 compat_month_rows=$(($(wc -l <"$WORK/export-compat-month.csv") - 1))
 compat_all_rows=$(($(wc -l <"$WORK/export-compat-all.csv") - 1))
-if [ "$compat_week_rows" -le "$compat_all_rows" ] && [ "$compat_month_rows" -le "$compat_all_rows" ]; then
-  ok "old calls narrow all-time (week $compat_week_rows, month $compat_month_rows, all $compat_all_rows)"
+if [ "$compat_all_rows" -gt 0 ] && [ "$compat_week_rows" -gt 0 ] && [ "$compat_month_rows" -gt 0 ] \
+  && [ "$compat_week_rows" -le "$compat_all_rows" ] && [ "$compat_month_rows" -le "$compat_all_rows" ]; then
+  ok "old calls narrow non-empty all-time (week $compat_week_rows, month $compat_month_rows, all $compat_all_rows)"
 else
-  bad "old calls narrow all-time" "week=$compat_week_rows month=$compat_month_rows all=$compat_all_rows"
+  bad "old calls narrow non-empty all-time" "week=$compat_week_rows month=$compat_month_rows all=$compat_all_rows"
 fi
 
 echo
@@ -706,8 +782,7 @@ x1,PartialProj,partial bait,2026-01-05T10:00:00,2026-01-05T11:00:00,01:00:00,60,
 x2,PartialProj,backwards,2026-01-05T12:00:00,2026-01-05T11:00:00,-01:00:00,-60,manual,
 CSV
 out=$("$CLI" import "$WORK/bad-import.csv" 2>&1); rc=$?
-if [ "$rc" -ne 0 ]; then ok "a bad import file is refused"; else bad "a bad import file is refused" "exit 0: $out"; fi
-contains "the refusal names the bad row" "row 3" "$out"
+refuses_with "a bad import file is refused" "row 3" "$out" "$rc"
 contains "the refusal says why" "must not end before it starts" "$out"
 check "the bad import added no entries" "$before_count" "$(listed)"
 check "the bad import changed no totals" "$before_total" "$(total)"
@@ -744,7 +819,13 @@ out=$("$CLI" source-add "$WORK/cal.ics")
 contains "source registers" "added source cal.ics (ics_file)" "$out"
 out=$("$CLI" refresh)
 contains "refresh fetches both items" "fetched 2 item(s): 2 new suggestion(s), 0 skipped" "$out"
-check "fetching created no entries" "0" "$("$CLI" list --json --search "Calendar review" | grep -o '"id"' | wc -l | tr -d ' ')"
+search_matches() { # search_matches <query>
+  local out rc
+  out=$("$CLI" list --json --search "$1" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then printf 'search-failed:%s' "$out"; return; fi
+  printf '%s\n' "$out" | grep -o '"id"' | wc -l | tr -d ' '
+}
+check "fetching created no entries" "0" "$(search_matches "Calendar review")"
 out=$("$CLI" refresh)
 contains "a second refresh inserts nothing" "0 new suggestion(s)" "$out"
 SG1=$("$CLI" suggestions | sed -n '1p' | cut -d' ' -f1)
@@ -775,14 +856,10 @@ SRC2=$("$CLI" source-add "$WORK/other.ics" | awk '{print $NF}')
 check "second source id is a UUID" "1" "$(printf '%s' "$SRC2" | grep -cE "^$UUID$")"
 out=$("$CLI" refresh "$SRC_PREFIX")
 contains "refresh accepts source id prefix" "fetched 2 item(s)" "$out"
-out=$("$CLI" source-update "$SRC2" --locator "$WORK/cal.ics" 2>&1)
-contains "an edit onto another source refuses" "already exists" "$out"
-out=$("$CLI" source-update "$SRC" --kind bogus 2>&1)
-contains "a bad kind refuses" "unknown source kind 'bogus'" "$out"
-out=$("$CLI" source-update "$SRC" --locator "" 2>&1)
-contains "an empty locator refuses" "a source needs a file path or URL" "$out"
-out=$("$CLI" source-update "$SRC" --kind caldav --locator "https://u:p@x.invalid/c/" 2>&1)
-contains "a CalDAV password in the URL refuses" "do not put a password in the source URL" "$out"
+refuses "an edit onto another source refuses" "already exists" "$CLI" source-update "$SRC2" --locator "$WORK/cal.ics"
+refuses "a bad kind refuses" "unknown source kind 'bogus'" "$CLI" source-update "$SRC" --kind bogus
+refuses "an empty locator refuses" "a source needs a file path or URL" "$CLI" source-update "$SRC" --locator ""
+refuses "a CalDAV password in the URL refuses" "do not put a password in the source URL" "$CLI" source-update "$SRC" --kind caldav --locator "https://u:p@x.invalid/c/"
 out=$("$CLI" sources)
 check "refusals changed nothing" "2" "$(printf '%s' "$out" | grep -c .)"
 out=$("$CLI" source-remove "$SRC2")
@@ -815,20 +892,35 @@ out=$("$CLI" export --from 2026-01-05 --to 2026-01-05)
 contains "the single-day range holds its entry" "from file" "$out"
 out=$("$CLI" export --from 2026-01-06 --to 2026-01-06)
 check "the next day holds none of it" "id,project,description,started_at,ended_at,duration_hms,duration_minutes,source,note" "$out"
-out=$("$CLI" export --from 2026-01-05 2>&1)
-contains "a range needs both ends" "needs both --from and --to" "$out"
+refuses "a range needs both ends" "needs both --from and --to" "$CLI" export --from 2026-01-05
 
 echo
 echo "== folder sync CLI surface (#173) =="
 out=$("$CLI" sync status --json)
-contains "sync status reports disabled initially" '"enabled":false' "$out"
-contains "sync status carries a 32-hex device_id" '"device_id":"' "$out"
+if AGREE=$(printf '%s' "$out" | python3 -c '
+import json, re, sys
+probs = []
+try:
+    status = json.load(sys.stdin)
+except Exception as exc:
+    probs.append("invalid JSON: %s" % exc)
+    status = {}
+if status.get("enabled") is not False:
+    probs.append("enabled is %r, not false" % status.get("enabled"))
+if not re.fullmatch(r"[0-9a-f]{32}", str(status.get("device_id", ""))):
+    probs.append("device_id %r is not 32 lowercase hex" % status.get("device_id"))
+print("ok" if not probs else ";".join(probs))
+'); then
+  check "sync status is disabled and carries a 32-hex device_id" "ok" "$AGREE"
+else
+  bad "sync status is disabled and carries a 32-hex device_id" "could not parse JSON: $out"
+fi
 out=$("$CLI" sync conflicts)
 check "no sync conflicts initially" "no sync conflicts" "$out"
-out=$("$CLI" sync now 2>&1)
-contains "sync now before enabling gives guidance" "sync is not enabled" "$out"
-out=$("$CLI" sync show-code 2>&1)
-contains "sync show-code before enabling gives guidance" "sync is not enabled" "$out"
+refuses "sync now before enabling gives guidance" "sync is not enabled" "$CLI" sync now
+refuses "sync show-code before enabling gives guidance" "sync is not enabled" "$CLI" sync show-code
+
+check "final entry count matches every created and removed" "$((created-removed))" "$(total_entries)"
 
 echo
 echo "======================================"

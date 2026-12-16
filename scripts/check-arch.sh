@@ -71,16 +71,23 @@ while IFS= read -r -d '' file; do
 done < <(find crates -path '*/src/*.rs' -print0 | sort -z)
 
 echo "== 4. Dependency boundaries (no zbus 6 in service, no tokio in workspace) =="
-if cargo tree -p timetrack-service -i zbus@6.3.0 >/dev/null 2>&1; then
+if ! svc_tree=$(cargo tree -p timetrack-service --prefix none 2>&1); then
+  echo "FAIL: could not inspect timetrack-service's dependency graph:" >&2
+  echo "$svc_tree" >&2
+  fail=1
+elif printf '%s\n' "$svc_tree" | grep -qE '^zbus v6\.'; then
   echo "FAIL: timetrack-service must not depend on zbus 6.x" >&2
-  cargo tree -p timetrack-service -i zbus@6.3.0 >&2 || true
+  printf '%s\n' "$svc_tree" | grep -E '^zbus v6\.' >&2
   fail=1
 fi
 
-tokio_tree=$(cargo tree -i tokio 2>/dev/null || true)
-if [ -n "$tokio_tree" ]; then
+if ! ws_tree=$(cargo tree --workspace --prefix none 2>&1); then
+  echo "FAIL: could not inspect the workspace dependency graph:" >&2
+  echo "$ws_tree" >&2
+  fail=1
+elif printf '%s\n' "$ws_tree" | grep -qE '^tokio '; then
   echo "FAIL: workspace dependency graph must not pull in tokio:" >&2
-  echo "$tokio_tree" >&2
+  printf '%s\n' "$ws_tree" | grep -E '^tokio ' >&2
   fail=1
 fi
 
