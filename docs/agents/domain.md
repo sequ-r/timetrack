@@ -1,5 +1,7 @@
 # Domain Docs
 
+> Agent-tool configuration, not project documentation; see [docs/README.md](../README.md) and [AGENTS.md](../../AGENTS.md).
+
 How the engineering skills should consume this repo's domain documentation when exploring the codebase.
 
 ## Before exploring, read these

@@ -91,6 +91,11 @@ elif printf '%s\n' "$ws_tree" | grep -qE '^tokio '; then
   fail=1
 fi
 
+echo "== 5. Documentation checks =="
+if ! bash "$ROOT/scripts/check-docs.sh"; then
+  fail=1
+fi
+
 if [ "$fail" != 0 ]; then
   echo "Architectural checks FAILED." >&2
   exit 1

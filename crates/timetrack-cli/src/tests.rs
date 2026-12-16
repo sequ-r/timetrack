@@ -18,6 +18,7 @@ use crate::format::{
     parse_export_scope, parse_when, pick_project, plan_import, read_piped_confirmation,
     snapshot_tz, status_json,
 };
+use clap::CommandFactory;
 use timetrack_proto::{EntryView, ProjectView, Snapshot};
 
 #[test]
@@ -1671,4 +1672,48 @@ fn dispatch_covers_all_top_level_command_groups() {
     assert!(reqs.iter().any(|r| matches!(r, Request::SyncRepair)));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Render the complete CLI reference (root help plus every subcommand's long
+/// help, recursively) from the clap definitions. Committed at docs/cli.md and
+/// checked by `cli_reference_is_up_to_date`.
+fn render_cli_reference() -> String {
+    fn visit(cmd: &clap::Command, path: &str, depth: usize, out: &mut String) {
+        let mut cmd = cmd.clone().term_width(100);
+        let help = cmd.render_long_help().to_string();
+        out.push_str(&format!(
+            "{} `{}`\n\n```text\n{}\n```\n\n",
+            "#".repeat(depth.min(6)),
+            path,
+            help.trim_end()
+        ));
+        for sub in cmd.get_subcommands().filter(|s| s.get_name() != "help") {
+            let name = sub.get_name().to_string();
+            visit(sub, &format!("{path} {name}"), depth + 1, out);
+        }
+    }
+    let mut out = String::from(
+        "# TimeTrack CLI reference\n\n\
+         Generated from the clap definitions in `crates/timetrack-cli/src/main.rs`. Do not edit by hand; regenerate with:\n\n\
+         ```sh\n\
+         UPDATE_CLI_DOCS=1 cargo test -p timetrack-cli cli_reference_is_up_to_date\n\
+         ```\n\n",
+    );
+    visit(&Cli::command(), "timetrack", 2, &mut out);
+    out
+}
+
+#[test]
+fn cli_reference_is_up_to_date() {
+    let generated = render_cli_reference();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md");
+    if std::env::var_os("UPDATE_CLI_DOCS").is_some() {
+        std::fs::write(&path, generated).expect("write docs/cli.md");
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(
+        committed, generated,
+        "docs/cli.md is out of date; regenerate with `UPDATE_CLI_DOCS=1 cargo test -p timetrack-cli cli_reference_is_up_to_date`"
+    );
 }

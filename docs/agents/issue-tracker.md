@@ -1,5 +1,7 @@
 # Issue tracker: GitHub
 
+> Agent-tool configuration, not project documentation; see [docs/README.md](../README.md) and [AGENTS.md](../../AGENTS.md).
+
 Issues and specs for this repo live as GitHub issues on `sequ-r/timetrack`. Use the `gh` CLI for all operations.
 
 ## Conventions

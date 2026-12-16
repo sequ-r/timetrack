@@ -1,5 +1,7 @@
 # AppImage self-update, plus zsync metadata for AppImageUpdate
 
+Status: accepted.
+
 The AppImage updates itself: on startup the GUI checks the latest GitHub
 release once, on a background thread, and only when running as an AppImage
 (`APPIMAGE` set, pointing at an existing file). A newer tag with an asset

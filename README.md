@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/sequ-r/timetrack/actions/workflows/ci.yml/badge.svg)](https://github.com/sequ-r/timetrack/actions/workflows/ci.yml)
 
-A time tracker for Linux. You **enter** time — a quick tap for the common case,
+A local-first time tracker for Linux, Windows, and macOS. You **enter** time — a quick tap for the common case,
 or an explicit interval when you are reconstructing the day — and the app tells
 you where a week went.
 
@@ -14,6 +14,19 @@ it occupy".
 The data lives in a **service**, not in either front end, so closing the GUI or
 the terminal never loses anything, and both can be open at once.
 
+## Contents
+
+- [Download](#download)
+- [Architecture](#architecture)
+- [What works today](#what-works-today)
+- [Running](#running)
+- [The terminal client](#the-terminal-client)
+- [AppImage](#appimage)
+- [Sync, backup, and recovery](#sync-backup-and-recovery)
+- [Known issues](#known-issues)
+- [Contributing](#contributing)
+- [Licence](#licence)
+
 ## Download
 
 The AppImage is the install: one portable file, no dependencies, no setup.
@@ -24,6 +37,9 @@ Take it from [the latest release](https://github.com/sequ-r/timetrack/releases/l
 chmod +x TimeTrack-x86_64.AppImage
 ./TimeTrack-x86_64.AppImage
 ```
+
+Windows and macOS installers are published alongside each release; see
+[Running](#running) for their install and upgrade contracts.
 
 See [Running](#running) for the terminal and tray modes, and
 [Updates](#updates) for how the image updates itself in place.
@@ -57,7 +73,9 @@ See [Running](#running) for the terminal and tray modes, and
 The core takes an explicit timestamp and never reads the clock, so the rules are
 identical everywhere and testable without any I/O. Aggregation is implemented in
 the core but *applied* by the service, so the GUI and the CLI cannot disagree
-about where a week starts.
+about where a week starts. For the full crate map, socket transport rules,
+storage details and enforced boundaries, see
+[docs/architecture.md](docs/architecture.md).
 
 ## What works today
 
@@ -80,78 +98,6 @@ the system save dialog — `timetrack-export-week-2026-W41.csv` and siblings by
 default, so one week never overwrites the last. Cancelling the dialog does
 nothing; without a portal it falls back to saving directly in your home
 directory.
-
-## Building
-
-Requires Rust 1.100 or newer (the crates are edition 2024; gpui 0.3.0
-uses APIs stabilized in 1.100).
-
-```sh
-cargo build --release
-# The tray's round-trip test spawns the debug service binary, which `cargo test`
-# does not build (it compiles test harnesses, not binaries):
-cargo build --package timetrack-service
-cargo test --workspace --features timetrack-gui/portal-stub   # unit tests (GUI tests need the system libs below)
-bash scripts/e2e.sh           # end-to-end checks against a real service
-bash scripts/gui-smoke.sh     # Wayland GUI checks: Sway headless launch, service IPC, Dark/Light/System themes
-```
-
-Coverage is informational, never a gate (#111). One-time setup
-(`rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked`),
-then:
-
-```sh
-# Pre-build the binaries the tray round-trip test spawns into llvm-cov's
-# target dir (it cleans that dir before building, hence --no-clean):
-cargo build --package timetrack-service --package timetrack-tray --target-dir target/llvm-cov-target
-cargo llvm-cov --no-clean --workspace --features timetrack-gui/portal-stub --summary-only
-cargo llvm-cov report --html --output-dir coverage-html   # browsable per-line report
-```
-
-CI runs the same commands in the non-blocking `coverage` job and uploads the
-HTML report as a run artifact. Baseline (2026-11-04): 63.9% lines overall —
-core 95.7%, service 73.2%, update 90.5%, tray 76.0%, proto 65.8%, cli 53.9%,
-gui 40.9% (the gpui render modules are exercised by the smoke check, not by
-unit tests, so they read 0% here).
-
-The `portal-stub` feature compiles in the save-dialog stub the GUI smoke
-check drives: there is no live portal on a headless X server. A released
-binary is built **without** it, so there is no stub in it to arm — the
-system save dialog cannot be talked out of the way by an environment
-variable.
-
-CI runs those same commands on every pull request and on `main`
-(`.github/workflows/ci.yml`: rustfmt, clippy, `cargo test --workspace`, then the
-service rig and the GUI smoke check, each job on its own so a red run names the
-one that failed). A failed smoke check uploads the screenshots and logs it took
-(`TT_SMOKE_ARTIFACTS`) as a run artifact. A push to `main` that touches the
-app (`crates/`, the manifests, the lockfile, `build-appimage.sh`, `data/`,
-`packaging/windows/`, `packaging/macos/`, `scripts/mint-version.sh`) then
-runs `release.yml`, which calls that workflow first and only afterwards
-mints the run's version, builds the AppImage, the Windows installer and
-the macOS disk image from it, tags the
-commit and publishes the release. Anything else runs the checks
-but mints no version. The version is the workspace manifest
-bumped past the latest tag -- ordinary runs only ever move the patch, so to
-ship a minor or major, bump `version` in the root `Cargo.toml` yourself and
-the pipeline takes it as-is. Dispatching `release.yml` by hand runs the same
-build and verification with `dry_run` on by default, so the packaging path
-can be checked without cutting a release (or a tag).
-
-On Linux the GUI additionally needs the system libraries gpui links against:
-
-```sh
-# Debian/Ubuntu
-apt install libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig-dev
-```
-
-`gui-smoke.sh` runs the GUI against a headless Sway Wayland compositor
-(`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`, `WLR_LIBINPUT_NO_DEVICES=1`, or
-your active Wayland session with `TT_USE_SESSION_WAYLAND=1`), using software
-Vulkan/OpenGL (`mesa-vulkan-drivers` / `vulkan-swrast`, or an extracted driver
-via `TT_LAVAPIPE_DIR`) so CI runners without a GPU present cleanly. Without Sway
-or a live Wayland socket, `TT_ALLOW_HEADLESS=1` still exercises startup, service
-IPC, and shutdown via GPUI's headless backend.
 
 ## Running
 
@@ -188,8 +134,10 @@ needs nothing: the first start imports `store.json` (plus its journal)
 into the database and leaves both files untouched as your backup.
 
 Host `cargo build` binaries are a development fallback only (see
-"Building" above): they need a service on the bus exactly like the tests
-do, and they never take part in an install.
+[CONTRIBUTING.md](CONTRIBUTING.md)): they talk to the service over the same
+local socket as the packaged binaries, auto-spawning the sibling
+`timetrack-service` binary when none is running, and they never take part in
+an install.
 
 On Windows the same release carries `TimeTrack-Setup-<version>.exe`, a
 per-user Inno Setup installer (no UAC prompt) bundling the GUI, the CLI,
@@ -201,7 +149,7 @@ through Add/Remove Programs, and `%LOCALAPPDATA%\timetrack` (your data)
 survives all of install, upgrade, repair and uninstall. Until a
 maintainer signing certificate is configured the installer is unsigned
 and SmartScreen says "unknown publisher"; releases say so explicitly —
-see `packaging/windows/README.md` for the full contract.
+see [`packaging/windows/README.md`](packaging/windows/README.md) for the full contract.
 
 On macOS the same release carries `TimeTrack-<version>-macos-<arch>.dmg`,
 a drag-to-Applications disk image holding `TimeTrack.app` with the GUI,
@@ -211,7 +159,7 @@ uninstall is Trash, and `~/Library/Application Support/timetrack` (your
 data) survives install, upgrade and uninstall. Until a maintainer Apple
 certificate is configured the image is unsigned and Gatekeeper refuses it
 until a right-click-Open; releases say so explicitly — see
-`packaging/macos/README.md` for the full contract. The v1 image is Apple
+[`packaging/macos/README.md`](packaging/macos/README.md) for the full contract. The v1 image is Apple
 silicon only; Intel Macs wait for a universal build.
 
 The CLI is one-shot only (§18): `timetrack quick -m 15` between other
@@ -239,8 +187,9 @@ The tray ships inside the AppImage and starts with the app: launching the
 GUI (or the CLI) starts it in the background next to the service, and it
 stays after the window closes until you pick its `Quit` row. There is only
 ever one: the tray owns `org.sequ.timetrack.tray` on the session bus for
-its lifetime — the same single-instance trick as the service — so starting
-the app again never stacks a second icon, and an extra copy just exits.
+its lifetime, so starting the app again never stacks a second icon and an
+extra copy just exits. The service's own single-instance guard is socket
+ownership, not a bus name.
 
 For the icon at login, before you have launched anything, add the tray to
 your desktop's startup applications (the image itself writes no autostart
@@ -263,11 +212,12 @@ install -Dm644 data/org.sequ.timetrack.tray.desktop ~/.local/share/applications/
 install -Dm644 data/org.sequ.timetrack.tray.desktop ~/.config/autostart/org.sequ.timetrack.tray.desktop
 ```
 
-Service bus-name ownership is unchanged by all of this: the tray connects
-to the service anonymously and never owns `org.sequ.timetrack`, so it can
-neither steal the service's name nor keep a stale service alive — it only
-reads. The one name it does own is its own, `org.sequ.timetrack.tray`,
-held purely so a second launch exits instead of stacking icons.
+The service has no D-Bus name any more (ADR 0017): it is reached only over
+the local socket, and single-instance ownership is the socket lock, so the
+tray can neither steal the service's identity nor keep a stale service alive
+— it only reads. The one bus name the tray owns is its own,
+`org.sequ.timetrack.tray`, held purely so a second launch exits instead of
+stacking icons.
 
 ### Quick-add without a tray (stock GNOME)
 
@@ -363,6 +313,8 @@ Durations accept `90m`, `1h30m` or `45s`; a bare number means minutes.
 The asymmetry is deliberate: `shorten` can never delete anything, and `undo`
 **refuses** an entry it did not create, so it cannot lose hand-entered time by
 accident.
+
+The full command and flag reference is generated at [docs/cli.md](docs/cli.md).
 
 ### No TUI
 
@@ -528,41 +480,16 @@ carries them — enough to check the scope, not enough to read the file.
 
 ## Contributing
 
-Issues live on [GitHub](https://github.com/sequ-r/timetrack/issues); the
-[`gh` CLI](https://cli.github.com/) is how to work with them. A good issue
-states what you saw, what you expected, and how to reproduce it. Triage
-moves through five labels: `needs-triage`, `needs-info`,
-`ready-for-agent` / `ready-for-human`, `wontfix`.
-
-Work happens on a branch named `<kind>/<what>` (`fix/…`, `feat/…`,
-`chore/…`) and lands through a pull request against `main`. One PR, one
-change; keep it small enough to review in one sitting.
-
-`REQUIREMENTS.md` is the agreed specification: read it before adding
-behaviour, and flag any contradiction instead of silently overriding it.
-Use the words in `GLOSSARY.md` (entry, project, export, … ― never
-interval, tag, report) and read the `docs/adr/` notes touching your area;
-their decisions stand unless explicitly reopened.
-
-Before opening the PR, run what CI runs (see "Building" above): rustfmt,
-clippy with `-D warnings`, the workspace tests, and the e2e / GUI rigs if
-you touched their area. Sign your commits.
-
-## Repository rules
-
-`main` is protected: no force-pushes, no deletions, signed commits, and
-green checks before a merge. `.github/workflows/ci.yml` is the single
-definition of green — rustfmt, clippy, `cargo test --workspace`, the
-service end-to-end rig and the headless GUI smoke check. The coverage and
-audit jobs are informational and never block.
-
-Releases cut from `main` only, and only when the push touches the app
-itself (see "Building" above for the path list). Each release mints its
-own version: the workspace manifest bumped past the latest tag,
-patch-only unless minor or major was raised in the root `Cargo.toml` by
-hand. The tag is pushed after the builds pass, so a failed run leaves
-nothing behind — and nothing is ever committed back: version bumps live
-only in the built artifacts.
+Contributor setup, verification commands, documentation rules and the
+CI/release pipeline live in [CONTRIBUTING.md](CONTRIBUTING.md). In short:
+issues live on [GitHub](https://github.com/sequ-r/timetrack/issues) and are
+triaged with five labels (`needs-triage`, `needs-info`,
+`ready-for-agent` / `ready-for-human`, `wontfix`); work lands through a
+small pull request against protected `main` with signed commits and green
+checks. Read [REQUIREMENTS.md](REQUIREMENTS.md) before changing behaviour, use
+the words in [GLOSSARY.md](GLOSSARY.md), and follow the decisions in
+[docs/adr/](docs/adr/README.md). See [docs/README.md](docs/README.md) for a map
+of all documentation.
 
 ## Licence
 

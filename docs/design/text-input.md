@@ -1,5 +1,7 @@
 # GUI text input: spike findings (#109) and composition (#126)
 
+Status: implemented design notes for #109, #126 and #127 — kept as the record of what the shared text editor covers and what still needs a live desktop pass.
+
 What the GUI's text fields can and cannot do, where each claim is pinned,
 and what is deliberately left for follow-up. Maintained alongside
 `crates/timetrack-gui/src/app/textline.rs`, which is the one caret and

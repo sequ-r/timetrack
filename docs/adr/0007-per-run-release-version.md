@@ -1,5 +1,7 @@
 # Every pipeline run cuts its own version
 
+Status: accepted.
+
 `release.yml` runs on every push to `main` (and on manual dispatch) and
 mints its own version per run: the greater of the workspace manifest and
 the latest `v*` tag, patch-bumped when the manifest is not ahead. Ordinary

@@ -1,9 +1,9 @@
 name: ci
 
-# The checks a change has to pass: rustfmt, clippy, the unit tests, the service
-# end-to-end rig, and the headless GUI smoke check. This workflow is the only
-# definition of them -- `release.yml` calls it, so a tag publishes nothing
-# until these jobs pass on the tagged commit.
+# The checks a change has to pass: rustfmt, arch + docs checks, clippy, the
+# unit tests, the service end-to-end rig, and the headless GUI smoke check.
+# This workflow is the only definition of them -- `release.yml` calls it, so
+# a tag publishes nothing until these jobs pass on the tagged commit.
 
 on:
   push:
@@ -30,7 +30,7 @@ env:
   # gpui links these, and both clippy and `cargo test --workspace` build the GUI
   # crate along with the rest of the workspace, so every job that compiles the
   # workspace needs them -- without them the build fails, which reads as a
-  # broken test rather than as a missing -dev package (README, "Building").
+  # broken test rather than as a missing -dev package (CONTRIBUTING.md, "Requirements").
   GUI_LIBS: libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig-dev
   # gui-smoke runs the real GUI against a headless Sway Wayland compositor
   # (WLR_BACKENDS=headless, WLR_RENDERER=pixman, WLR_LIBINPUT_NO_DEVICES=1)
@@ -101,7 +101,7 @@ jobs:
     # so it can gate. `continue-on-error` keeps a coverage-tooling failure
     # from reddening a change, and this job is deliberately absent from the
     # branch-protection required checks. The same commands run locally —
-    # see "Coverage" in the README's Building section.
+    # see "Coverage" in CONTRIBUTING.md.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
@@ -153,7 +153,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      # The rig drives the release binaries, which is how the README tells a
+      # The rig drives the release binaries, matching how the docs tell a
       # person to run them. Neither the CLI nor the service pulls in gpui, so
       # this build is a fraction of the GUI one.
       - run: cargo build --release --locked --package timetrack-cli --package timetrack-service

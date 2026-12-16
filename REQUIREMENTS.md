@@ -1,12 +1,19 @@
 # TimeTrack requirements
 
-Status: **v1 agreed and largely built; v2 rework agreed, in progress.**
+Status: **v1 agreed and built; v2 rework (§16–§20) agreed, with nearly all
+slices landed — §15 records the current gaps.**
 Sections marked **[DECIDED]** were settled with the author. The v2 rework
 (§16–§20) settled three further decisions with the author: desktop
 multiplatform with sync-ready data, read-only external calendar/task
 sources, and an embedded SQLite store with automatic migration. Where a v1
 decision and a v2 section disagree, the v2 section wins and says which
 earlier decision it supersedes.
+
+**How to read this document.** §1–§15 began as the v1 specification and keep
+superseded clauses inline (marked *Superseded …*); §16–§20 are the v2
+decisions and win over v1 where they disagree; §15 is the single record of
+what is built and what remains open. Current design rationale lives in the
+ADRs ([index](docs/adr/README.md)).
 
 > **What exists right now** is tracked in [§15 Build status](#15-build-status).
 > This document is the specification; §15 is the gap between it and the code.
@@ -538,17 +545,16 @@ specification and the implementation do not quietly diverge.
 
 | Requirement | Where | Verified by |
 |---|---|---|
-| §3 Model, `ended_at: i64` | `core/src/model.rs` | 201 core tests |
+| §3 Model, `ended_at: i64` | `core/src/model.rs` | core unit tests |
 | §4 Sum of durations, overlap counted twice | `core/src/aggregate.rs` | unit tests + e2e totals |
 | §4 >24h/day warning, never a rejection | `core/src/rules.rs::days_exceeding_24h` | e2e |
 | §5 Methods 1–4 | core, service, CLI | e2e exercises all four |
 | §5 Shorten never deletes | `rules.rs::set_times` | service test |
 | §5 Undo refuses a non-quick-add | `rules.rs` + service | e2e and unit tests |
 | §6 Quick-add 5/15/30/60, own entry each | `rules.rs::quick_add` | e2e |
-| #110 Typed D-Bus API, dual-served transition | ADR 0012: `Entries2` typed structs + named `WireError`s, clients probe `ApiVersion` and fall back to legacy JSON | proto round-trip/size tests, e2e typed checks, both-directions skew probe |
 | §6/#105 Quick-add reachable per desktop | ADR 0011: tray bundled in AppImage for watcher desktops, launcher quick-add actions + `quick --notify` on stock GNOME, watcherless tray notice | CLI notification unit test, tray notice unit test, AppImage contents check |
 | §7 Timer cut; no `running` anywhere | whole tree | a test asserts no `running` field exists |
-| §8 Split and merge | core + service D-Bus, GUI `s`/`m`, CLI `split`/`merge` | unit tests + e2e + gui-smoke |
+| §8 Split and merge | core + service (socket wire, ADR 0017), GUI `s`/`m`, CLI `split`/`merge` | unit tests + e2e + gui-smoke |
 | §8 Split/merge confirmation stating the shrink | shared `merge_shrink_ms`/`format_merge_delta` in `rules.rs`; GUI confirm banner, CLI prompt/`--yes` | core/GUI/CLI tests + e2e (touching + overlap merges, 5 refusal guards) |
 | §8 Merge takes the union, may shrink the total | `rules.rs::merge_entries` | tests assert both cases |
 | §9 ISO weeks, months, per-project | `core/src/aggregate.rs` | boundary tests |
@@ -561,9 +567,9 @@ specification and the implementation do not quietly diverge.
 | §14 Archived projects stay in totals | `rules.rs::set_archived` | service test |
 | §2 Version field, no migration | `model.rs::STORE_VERSION` | storage test |
 | §2 Corrupt store refused, not reset | `storage.rs` | storage test |
-| §2/#103 Incremental persistence, push refresh | `storage.rs` (`Journal` append + checkpoint, ADR 0010), service `Changed` signal, clients wake on signal with slow fallback poll | storage journal tests (incl. 20k-entry byte bound, torn-tail, pre-journal load), tray real-service `Changed` assertion |
+| §2/#103 Incremental persistence, push refresh | `store/src/` (SQLite, ADR 0014; legacy JSON reader in `core/src/storage.rs`), service `Changed` push over the socket subscription (ADRs 0010/0013), clients wake on signal with slow fallback poll | store and legacy-import tests, tray real-service `Changed` assertion |
 | §5 Methods 1 and 2 as one dialog, GUI + CLI | `core/src/parse.rs` (shared spellings), GUI dialog (`a` new / `e` edit), CLI wrappers | core/GUI tests + gui-smoke (open, cancel, save, typed text) |
-| §10 CSV export, ISO 8601 local time, `HH:MM:SS` + minutes, `source`, GUI + CLI, week/month/all | `core/src/export.rs`, service `ExportCsv`, CLI `export`, GUI Export tab | core/service tests + e2e (157 checks) |
+| §10 CSV export, ISO 8601 local time, `HH:MM:SS` + minutes, `source`, GUI + CLI, week/month/all | `core/src/export.rs`, service `ExportCsv`, CLI `export`, GUI Export tab | core/service tests + e2e checks |
 | §9 Named-zone DST bucketing per instant | `core/src/tz.rs` (`Tz`, tz-database via `chrono-tz`), service `Tz::try_from_env` (strict, refreshed live; ADR 0009), snapshot `tz` + per-instant `local_offset_ms`, CLI/GUI strict `Tz::from_snapshot` | core DST tests (Rome winter/summer, both transition days' wall clocks, week-split), service client/service agreement test across both transitions, live `TZ=Europe/Rome` snapshot check |
 | §11 Project rename and recolour | `core::update_project`, service `UpdateProject`, CLI `rename`/`recolour`, GUI naming prompt (`n` new / `r` rename) + colour dot | core/service/CLI/GUI tests + e2e (rename, recolour, 5 guards, snapshot asserts) + gui-smoke (prompt paint, keyboard create/rename) |
 | §13 Core free of GUI/IPC/async/clock | `core/` | by construction |
@@ -573,12 +579,12 @@ specification and the implementation do not quietly diverge.
 | §16 platform data dirs (Linux XDG unchanged, macOS Application Support, Windows LOCALAPPDATA) + native Windows/macOS CI job for the portable stack | `service/src/platform.rs`, `.github/workflows/ci.yml` (`cross`) | pure per-OS unit tests on Linux; local `cargo check` of core/proto/CLI/tray for `x86_64-pc-windows-gnu` and `x86_64-apple-darwin` (store needs a native C toolchain, so it is proved by the CI job, not locally) |
 | §19-adjacent client slices: `list --search` (#131, server-side `ListEntries`, totals unfiltered) and `import` of our own CSV (#132, match-by-name projects, whole-second dedupe, `--dry-run`, notes restored over the socket) | `core/src/export.rs::parse_export_csv`, `cli/src/` | core round-trip/refusal tests, CLI filter/plan tests, e2e search-import section (own-export no-op, foreign row, re-import skip) |
 | §19 `.ics` external sources, CLI surface: core parser (VEVENT/VTODO, TZID/floating/UTC, folding, durations; all-day/no-UID skipped, RRULE first occurrence only), store schema, service fetch (file + capped HTTPS, read-only), socket wire, `source-add`/`sources`/`refresh`/`suggestions`/`confirm`/`dismiss`; confirm creates an `External` entry | `core/src/ics.rs`, `store/src/`, `service/src/interface/`, `cli/src/` | core parser tests, store dedupe/decide tests, service-seam socket round-trip (refresh/confirm/dismiss/set-note), e2e .ics section |
-| §16 recurrence expansion (windowed RRULE: FREQ/INTERVAL/COUNT/UNTIL/BYDAY/BYMONTHDAY/BYMONTH/EXDATE, wall-clock across DST, refresh window −31d…+93d), CalDAV read-only collections (PROPFIND+GET, Basic auth from userinfo + `TIMETRACK_CALDAV_PASSWORD`, passwords refused in locators), GUI suggestions section on Home, custom date-range export (#133, started-at-wins) | `core/src/ics.rs`, `service/src/caldav.rs`, `gui/src/app/render/home.rs`, `core/src/export.rs` | core recurrence/DST tests, CalDAV local-server tests, GUI unit tests 198/198 (739 workspace tests total) and a headless-backend launch against a seeded service, e2e range section |
+| §16 recurrence expansion (windowed RRULE: FREQ/INTERVAL/COUNT/UNTIL/BYDAY/BYMONTHDAY/BYMONTH/EXDATE, wall-clock across DST, refresh window −31d…+93d), CalDAV read-only collections (PROPFIND+GET, Basic auth from userinfo + `TIMETRACK_CALDAV_PASSWORD`, passwords refused in locators), GUI suggestions section on Home, custom date-range export (#133, started-at-wins) | `core/src/ics.rs`, `service/src/caldav.rs`, `gui/src/app/render/home.rs`, `core/src/export.rs` | core recurrence/DST tests, CalDAV local-server tests, GUI unit tests and a headless-backend launch against a seeded service, e2e range section |
 | §19 GUI source editor + CalDAV OS credentials (#149), discovery (#150), incremental sync (#151), source edit/removal (#153), and CalDAV HTTPS/loopback + no-cross-origin/downgrade credential redirect boundary | `service/src/caldav.rs`, `service/src/credentials.rs`, `service/src/interface/sources.rs`, `gui/src/app/dialogs/source.rs` | local-server redirect/downgrade/HTTPS-boundary tests, service credential/discovery/incremental tests, CLI + GUI tests |
 | §16 Hardened local-socket transport: per-user socket/pipe derivation, Windows owner-only pipe ACL, cross-platform `CALL_TIMEOUT`, atomic `File::try_lock()` single-instance ownership, bounded worker/subscriber concurrency | `proto/src/socket.rs`, `service/src/socket.rs` | wedged-peer timeout test, 8-thread concurrent `serve_at` single-owner test, per-OS path/pipe tests |
 | §16/#17 Wire v2 (`SOCKET_API_VERSION = 2`), persisted store `revision`, targeted delta mutations with pre-image rollback (no whole-store clone), DST-aware bounded snapshots (≤200 entries / ≤256 KiB at 20k entries), composite `WorkspaceState`, server-side `ListEntries`, live `VersionMismatch`, and sync-first `timetrack-proto::Client` with Linux-only `desktop-notify` | `store/src/`, `proto/src/`, `service/src/`, `cli/src/`, `gui/src/`, `tray/src/` | 20k-entry frame-size & mutation tests, Rome DST week-window tests, write-lock rollback test, `VersionMismatch` probe test, e2e + tray real-service rig |
 | §20 Folder sync (#171–#176, ADR 0020): encrypted envelopes, source UUIDs + tombstones, confirmed external UIDs, watermark compaction + peer quarantine + repair, CLI + GUI sync & conflict review | `service/src/sync/`, `store/src/sync.rs`, `cli/src/cmd/sync.rs`, `gui/src/app/source_sync.rs` | multi-device merge/compaction/quarantine/repair tests, store sync-metadata tests, CLI/GUI sync tests |
-| #129 D-Bus service transport retired: socket-only service and client, tray fake re-served over socket frames, e2e oracle is `timetrack snapshot`, service/CLI drop zbus (notifications and the tray menu remain D-Bus protocols, as they are) | ADR 0017, `proto/src/lib.rs`, `service/src/main.rs`, `scripts/e2e.sh` | all crate tests green after removal, e2e 159 checks with no session bus started |
+| #129 D-Bus service transport retired: socket-only service and client, tray fake re-served over socket frames, e2e oracle is `timetrack snapshot`, service/CLI drop zbus (notifications and the tray menu remain D-Bus protocols, as they are) | ADR 0017, `proto/src/lib.rs`, `service/src/main.rs`, `scripts/e2e.sh` | all crate tests green after removal, e2e checks with no session bus started |
 | §16 Windows installer (#158): per-user Inno Setup package (GUI+CLI+service+tray, Start Menu/desktop/PATH, tray autostart), `%LOCALAPPDATA%\timetrack` preserved on install/upgrade/repair/uninstall, Authenticode signing via maintainer secrets with an explicit unsigned fallback | `packaging/windows/` (`timetrack.iss`, `build-installer.ps1`), `.github/workflows/release.yml` (`windows-installer`) | Linux-verifiable checks only (script structure, icon, workflow parse, checksum wiring); ISCC compile, signing, and the clean-VM install→upgrade→uninstall walkthrough stay open until a Windows run |
 | §16 macOS bundle (#159): drag-to-Applications DMG holding `TimeTrack.app` (GUI+CLI+service+tray co-located in `Contents/MacOS` for the sibling spawn, `Info.plist`, generated `.icns`, Hardened Runtime, single-arch Apple-silicon v1), `~/Library/Application Support/timetrack` preserved on install/upgrade/uninstall, Developer-ID signing + notarization + stapling via maintainer secrets with an explicit unsigned fallback | `packaging/macos/` (`Info.plist`, `TimeTrack.entitlements`, `build-bundle.sh`), `.github/workflows/release.yml` (`macos-dmg`) | Linux-verifiable checks only (plist syntax, script checks, workflow parse, checksum wiring); native build, signing, notarization, and the clean-account install→upgrade→uninstall walkthrough stay open until a macOS run |
 
@@ -801,10 +807,12 @@ send the secret through the #149 service operations into the OS
 credential store, so setup finishes without the CLI. The CLI gains
 `source-update`, and the Home suggestions section is unchanged.
 
-## 20. Sync-ready, not sync **[DECIDED — v2]**
+## 20. Sync **[DECIDED — v2]**
 
-v2 ships **no sync, no account, no server** (§12) — but it stops making
-sync impossible, which the v1 model was quietly doing:
+v2 ships **no account and no server** (§12), and it stops making sync
+impossible, which the v1 model was quietly doing. Folder sync itself landed
+later (#161, #171–#176, ADR 0020) over a user-held folder; the sync-ready
+groundwork below is what it builds on:
 
 - UUID ids on entries and projects (v1's `e{n}`/`p{n}` counters collide
   the moment a second machine creates anything).
@@ -814,9 +822,9 @@ sync impossible, which the v1 model was quietly doing:
 - External-source configuration (but **not** its secrets) is ordinary
   store data, so it can travel with the same future sync.
 
-That is the whole v2 commitment: when one person's sync is designed
-later, it reconciles records that already know their identity and
-history, instead of needing a third storage migration first.
+That was the v2 grounding: when one person's folder sync landed, it
+reconciled records that already knew their identity and history, instead of
+needing a third storage migration first.
 
 **Landed (#148, ADR 0018):** entry and project ids are UUIDv4,
 lowercase hyphenated, minted only at the service/store boundary — the
