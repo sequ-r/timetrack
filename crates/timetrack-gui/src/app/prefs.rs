@@ -90,16 +90,27 @@ pub(crate) fn format_prefs(prefs: &GuiPrefs) -> String {
     format!("theme={}\n", prefs.theme.as_str())
 }
 
+fn load_from(path: &Path) -> GuiPrefs {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_prefs(&text),
+        Err(_) => GuiPrefs::default(),
+    }
+}
+
+fn save_to(path: &Path, prefs: &GuiPrefs) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format_prefs(prefs));
+}
+
 /// Load persisted GUI preferences, falling back cleanly to defaults when
 /// absent or unreadable.
 pub(crate) fn load_prefs() -> GuiPrefs {
     let Some(path) = prefs_path() else {
         return GuiPrefs::default();
     };
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse_prefs(&text),
-        Err(_) => GuiPrefs::default(),
-    }
+    load_from(&path)
 }
 
 /// Persist GUI preferences best-effort; ignore I/O errors so read-only
@@ -108,10 +119,7 @@ pub(crate) fn save_prefs(prefs: &GuiPrefs) {
     let Some(path) = prefs_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, format_prefs(prefs));
+    save_to(&path, prefs);
 }
 
 #[cfg(test)]
@@ -179,5 +187,25 @@ mod tests {
             )
         );
         assert_eq!(prefs_path_from(PrefsOs::Linux, None, None, None), None);
+    }
+
+    #[test]
+    fn saving_then_loading_round_trips_and_missing_or_garbage_falls_back() {
+        let dir = std::env::temp_dir().join(format!("tt-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("gui.conf");
+        assert_eq!(load_from(&path), GuiPrefs::default());
+
+        for theme in [
+            ThemePreference::Light,
+            ThemePreference::Dark,
+            ThemePreference::System,
+        ] {
+            save_to(&path, &GuiPrefs { theme });
+            assert_eq!(load_from(&path), GuiPrefs { theme });
+        }
+        std::fs::write(&path, "not a preference file\n").unwrap();
+        assert_eq!(load_from(&path), GuiPrefs::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

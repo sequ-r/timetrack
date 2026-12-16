@@ -151,16 +151,25 @@ else
 fi
 
 echo "== the GUI launches against it =="
-"$GUI" >"$WORK/gui.log" 2>&1 &
+SEED_REV=$("$CLI" snapshot 2>/dev/null | sed -nE 's/.*"revision":([0-9]+).*/\1/p' | head -1)
+if [ -z "$SEED_REV" ]; then
+  bad "CLI snapshot names the seeded revision" "empty revision"
+  SEED_REV="missing"
+fi
+TIMETRACK_GUI_TRACE=1 "$GUI" >"$WORK/gui.log" 2>&1 &
 GUI_PID=$!
 if [ "$WINDOWS" = 1 ]; then GUI_HANDLE=$(basename "$GUI"); else GUI_HANDLE=$GUI_PID; fi
 
-# Wait for the first frame, refusing to outlive the process: a GUI that
-# exits early (no display, a missing library) fails here with its log,
-# not with a timeout that hides the cause.
+# Wait for the first frame and the seeded snapshot, refusing to outlive the
+# process: a GUI that exits early (no display, a missing library) fails here
+# with its log, not with a timeout that hides the cause.
 framed=0
 for _ in $(seq 1 90); do
-  if grep -q "first frame rendered" "$WORK/gui.log" 2>/dev/null; then framed=1; break; fi
+  if grep -q "first frame rendered" "$WORK/gui.log" 2>/dev/null \
+    && grep -q "timetrack-gui: snapshot revision=$SEED_REV entries=1 total_entries=1 " "$WORK/gui.log" 2>/dev/null; then
+    framed=1
+    break
+  fi
   if ! proc_alive "$GUI_HANDLE"; then break; fi
   sleep 1
 done
@@ -168,10 +177,15 @@ if [ "$framed" = 1 ]; then
   ok "GUI rendered its first frame"
 else
   if proc_alive "$GUI_HANDLE"; then
-    bad "GUI rendered its first frame" "still running after 90s with no first-frame marker"
+    bad "GUI rendered its first frame" "still running after 90s with no first-frame/seeded-snapshot marker"
   else
     bad "GUI rendered its first frame" "GUI exited early -- the log follows"
   fi
+fi
+if grep -qE "timetrack-gui: snapshot revision=$SEED_REV entries=1 total_entries=1 week_total_ms=[0-9]+ total_ms=900000 projects=[0-9]+" "$WORK/gui.log" 2>/dev/null; then
+  ok "GUI received the seeded entry through the service"
+else
+  bad "GUI received the seeded entry through the service" "no matching snapshot trace for revision $SEED_REV"
 fi
 
 if grep -q "connected to the service" "$WORK/gui.log" 2>/dev/null; then

@@ -158,13 +158,31 @@ impl TimetrackView {
     /// Take a fresh snapshot. Returns whether anything visible changed.
     fn apply_snapshot(&mut self, s: Snapshot) -> bool {
         let mut changed = false;
-        if !self.cache.snapshot_received {
+        let first_snapshot = !self.cache.snapshot_received;
+        if first_snapshot {
             self.cache.snapshot_received = true;
             changed = true;
         }
-        if s != self.cache.snapshot {
+        let snapshot_changed = s != self.cache.snapshot;
+        if snapshot_changed {
             self.cache.snapshot = s;
             changed = true;
+        }
+        // Test/diagnostic trace: a smoke check can prove the GUI received the
+        // same revision and totals the CLI sees, rather than only that the
+        // process stayed alive.
+        if (first_snapshot || snapshot_changed) && std::env::var_os("TIMETRACK_GUI_TRACE").is_some()
+        {
+            let snap = &self.cache.snapshot;
+            eprintln!(
+                "timetrack-gui: snapshot revision={} entries={} total_entries={} week_total_ms={} total_ms={} projects={}",
+                snap.revision,
+                snap.entries.len(),
+                snap.total_entries,
+                snap.week.total_ms,
+                snap.total_ms,
+                snap.projects.len()
+            );
         }
         let before = self.export.picker.anchor_text.clone();
         if let Ok(tz) = snapshot_tz(&self.cache.snapshot) {
@@ -703,9 +721,6 @@ static FIRST_FRAME_LOGGED: AtomicBool = AtomicBool::new(false);
 
 impl Render for TimetrackView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !FIRST_FRAME_LOGGED.swap(true, Ordering::Relaxed) {
-            eprintln!("timetrack-gui: first frame rendered");
-        }
         self.drain();
 
         if !self.focus.is_focused(window) {
@@ -718,6 +733,14 @@ impl Render for TimetrackView {
         let maximized = window.is_maximized();
         let resolved_theme = self.resolved_theme(window);
         let palette = Palette::for_theme(resolved_theme);
+        if !FIRST_FRAME_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("timetrack-gui: first frame rendered");
+            eprintln!(
+                "timetrack-gui: theme preference={} resolved={}",
+                self.theme_pref.as_str(),
+                resolved_theme.as_str()
+            );
+        }
 
         let root = div()
             .id("root")

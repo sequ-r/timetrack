@@ -64,6 +64,15 @@ pub(crate) enum ResolvedTheme {
     Dark,
 }
 
+impl ResolvedTheme {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 /// Concrete RGBA palette (`0xRRGGBBAA`) for a [`ResolvedTheme`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Palette {
@@ -269,7 +278,10 @@ mod tests {
             ThemePreference::Dark,
         ] {
             assert_eq!(ThemePreference::parse(pref.as_str()), Some(pref));
+            assert!(!pref.label().is_empty());
         }
+        assert_eq!(ResolvedTheme::Light.as_str(), "Light");
+        assert_eq!(ResolvedTheme::Dark.as_str(), "Dark");
         assert_eq!(ThemePreference::parse("DARK"), Some(ThemePreference::Dark));
         assert_eq!(ThemePreference::parse("bogus"), None);
 

@@ -47,13 +47,44 @@ SWAY_IPC=""
 
 pass=0
 fail=0
+SWAY_MODE=0
+SEED_ENTRIES=2
+SEED_TOTAL_MS=4500000
 ok()  { pass=$((pass+1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail+1)); printf '  FAIL  %s\n' "$1"; [ $# -gt 1 ] && printf '        %s\n' "$2"; return 0; }
 check() { # check <desc> <expected> <actual>
   if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected [$2] got [$3]"; fi
 }
 contains() { # contains <desc> <needle> <haystack>
-  case "$3" in *"$2"*) ok "$1";; *) bad "$1" "expected [$2]";; esac
+  if [ -z "$2" ]; then
+    bad "$1" "test bug: an empty needle would pass vacuously"
+    return 0
+  fi
+  case "$3" in *"$2"*) ok "$1";; *) bad "$1" "expected [$2] in [$(printf '%s' "$3" | head -3)]";; esac
+}
+
+snapshot_revision() {
+  "$CLI" snapshot 2>/dev/null | sed -nE 's/.*"revision":([0-9]+).*/\1/p' | head -1
+}
+
+wait_gui_snapshot() { # wait_gui_snapshot <label> <log> <entries> <total_ms>
+  local label="$1" log="$2" entries="$3" total_ms="$4" rev
+  rev=$(snapshot_revision)
+  if [ -z "$rev" ]; then
+    bad "$label" "CLI snapshot gave no revision"
+    return 0
+  fi
+  for _ in $(seq 1 60); do
+    if grep -qE "^timetrack-gui: snapshot revision=$rev entries=$entries total_entries=$entries week_total_ms=[0-9]+ total_ms=$total_ms projects=[0-9]+$" "$log" 2>/dev/null; then
+      ok "$label (revision $rev, $entries entries, ${total_ms}ms)"
+      return 0
+    fi
+    if [ -n "${GUI_PID:-}" ] && ! kill -0 "$GUI_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
+  done
+  bad "$label" "no GUI snapshot trace for revision=$rev entries=$entries total_ms=$total_ms; tail: $(tail -5 "$log" 2>/dev/null)"
 }
 
 cleanup() {
@@ -115,12 +146,15 @@ EOF
   export DISPLAY=""
   unset GPUI_HEADLESS || true
   MODE="wayland"
+  SWAY_MODE=1
 
   if command -v swaymsg >/dev/null 2>&1 && [ -S "$SWAYSOCK" ]; then
     SEATS=$(swaymsg -s "$SWAYSOCK" -t get_seats 2>/dev/null || true)
     contains "headless sway provides wl_seat (seat0)" "seat0" "$SEATS"
     OUTPUTS=$(swaymsg -s "$SWAYSOCK" -t get_outputs 2>/dev/null || true)
     contains "headless sway provides virtual output" "HEADLESS-1" "$OUTPUTS"
+  else
+    bad "headless sway exposes its IPC socket and swaymsg" "swaymsg missing or $SWAYSOCK absent"
   fi
 elif [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
   export XDG_SESSION_TYPE=wayland
@@ -227,6 +261,8 @@ launch_gui_pass() {
   local label="$1"
   local theme="$2"
   local keep_running="${3:-0}"
+  local expected_pref="$4"
+  local expected_resolved="$5"
   local log="$WORK/gui-$label.log"
 
   echo "== GUI pass: $label =="
@@ -235,6 +271,7 @@ launch_gui_pass() {
   HOME="$WORK" \
     XDG_CONFIG_HOME="$WORK/config" \
     TIMETRACK_NO_UPDATE_CHECK=1 \
+    TIMETRACK_GUI_TRACE=1 \
     "$GUI" >"$log" 2>&1 &
   GUI_PID=$!
 
@@ -243,11 +280,11 @@ launch_gui_pass() {
     if ! kill -0 "$GUI_PID" 2>/dev/null; then
       break
     fi
-    if grep -q "connected to the service" "$log" 2>/dev/null; then
-      if [ "$MODE" = "headless" ] || grep -q "first frame rendered" "$log" 2>/dev/null; then
-        ready=1
-        break
-      fi
+    if grep -q "connected to the service" "$log" 2>/dev/null \
+      && grep -q "first frame rendered" "$log" 2>/dev/null \
+      && grep -q "timetrack-gui: snapshot revision=" "$log" 2>/dev/null; then
+      ready=1
+      break
     fi
     sleep 0.5
   done
@@ -261,20 +298,59 @@ launch_gui_pass() {
     ok "$label opened window without error"
   fi
 
+  contains "$label logged its startup session" "backend=" "$log_text"
+  contains "$label rendered first frame" "first frame rendered" "$log_text"
   if [ "$MODE" = "wayland" ]; then
     contains "$label selected Wayland backend" "backend=Wayland" "$log_text"
-    contains "$label rendered first frame" "first frame rendered" "$log_text"
-    if [ -n "${SWAY_IPC:-}" ] && command -v swaymsg >/dev/null 2>&1 && [ -S "$SWAY_IPC" ]; then
+    if [ "$SWAY_MODE" = "1" ]; then
       local tree_ok=0
-      for _ in $(seq 1 10); do
-        if swaymsg -s "$SWAY_IPC" -t get_tree 2>/dev/null | grep -q '"TimeTrack"'; then
-          tree_ok=1
-          break
+      for _ in $(seq 1 20); do
+        if command -v swaymsg >/dev/null 2>&1 && [ -S "$SWAY_IPC" ]; then
+          if command -v python3 >/dev/null 2>&1; then
+            if swaymsg -s "$SWAY_IPC" -t get_tree 2>/dev/null | python3 -c '
+import json, sys
+pid = int(sys.argv[1])
+try:
+    tree = json.load(sys.stdin)
+except Exception as exc:
+    print("invalid sway tree: %s" % exc)
+    sys.exit(1)
+found = []
+def walk(node):
+    if node.get("name") == "TimeTrack":
+        rect = node.get("rect", {})
+        found.append((node.get("pid"), node.get("visible", True), rect.get("width", 0), rect.get("height", 0)))
+    for kid in list(node.get("nodes", [])) + list(node.get("floating_nodes", [])):
+        walk(kid)
+walk(tree)
+live = [w for (p, v, w, h) in found if w > 0 and h > 0 and v and (p is None or p == pid)]
+print("ok" if live else "no live TimeTrack node for pid %d: %r" % (pid, found))
+' "$GUI_PID" | grep -qx 'ok'; then
+              tree_ok=1
+              break
+            fi
+          elif swaymsg -s "$SWAY_IPC" -t get_tree 2>/dev/null | grep -q '"name": "TimeTrack"'; then
+            tree_ok=1
+            break
+          fi
         fi
         sleep 0.3
       done
-      check "$label mapped Wayland toplevel in Sway tree" "1" "$tree_ok"
+      check "$label mapped a live Wayland toplevel in Sway tree" "1" "$tree_ok"
     fi
+  elif [ "$MODE" = "headless" ]; then
+    contains "$label selected headless backend" "backend=Headless" "$log_text"
+  fi
+
+  contains "$label loaded the $expected_pref theme preference" "theme preference=$expected_pref " "$log_text"
+  if [ "$expected_resolved" = "any" ]; then
+    if printf '%s\n' "$log_text" | grep -qE "theme preference=$expected_pref resolved=(Light|Dark)"; then
+      ok "$label resolved the system theme to a concrete palette"
+    else
+      bad "$label resolved the system theme to a concrete palette" "missing theme line"
+    fi
+  else
+    contains "$label resolved the $expected_resolved theme" "theme preference=$expected_pref resolved=$expected_resolved" "$log_text"
   fi
   contains "$label connected to service" "connected to the service" "$log_text"
 
@@ -284,24 +360,37 @@ launch_gui_pass() {
     bad "$label stayed alive" "process exited or timed out before ready"
   fi
 
+  wait_gui_snapshot "$label applied the seeded snapshot" "$log" "$SEED_ENTRIES" "$SEED_TOTAL_MS"
+
   if [ "$keep_running" != "1" ]; then
     stop_gui "$label"
   fi
 }
 
-launch_gui_pass "dark" "" 1
+launch_gui_pass "dark" "" 1 "dark" "Dark"
 
 echo "== live IPC updates while GUI runs =="
+DARK_LOG="$WORK/gui-dark.log"
 QUICK_OUT=$("$CLI" quick -p Work -m 5 2>&1 || true)
 contains "CLI quick-add during live GUI" "added 00:05:00" "$QUICK_OUT"
 QUICK_ID=$(printf '%s\n' "$QUICK_OUT" | sed -nE 's/.*\(([^)]+)\).*/\1/p' | head -1)
-"$CLI" recolour Work 2ea043 >/dev/null 2>&1 && ok "CLI recolour during live GUI" || bad "CLI recolour during live GUI"
+wait_gui_snapshot "live quick-add reached GUI" "$DARK_LOG" 3 4800000
+if "$CLI" recolour Work 2ea043 >/dev/null 2>&1; then
+  ok "CLI recolour during live GUI"
+else
+  bad "CLI recolour during live GUI"
+fi
+wait_gui_snapshot "live recolour reached GUI" "$DARK_LOG" 3 4800000
 if [ -n "$QUICK_ID" ]; then
-  "$CLI" undo "$QUICK_ID" >/dev/null 2>&1 && ok "CLI undo during live GUI" || bad "CLI undo during live GUI"
+  if "$CLI" undo "$QUICK_ID" >/dev/null 2>&1; then
+    ok "CLI undo during live GUI"
+  else
+    bad "CLI undo during live GUI"
+  fi
 else
   bad "CLI undo during live GUI" "missing entry id in [$QUICK_OUT]"
 fi
-sleep 1.5
+wait_gui_snapshot "live undo reached GUI" "$DARK_LOG" 2 4500000
 if [ -n "$GUI_PID" ] && kill -0 "$GUI_PID" 2>/dev/null; then
   ok "GUI survived live IPC mutations"
 else
@@ -309,8 +398,8 @@ else
 fi
 stop_gui "dark"
 
-launch_gui_pass "light" "light" 0
-launch_gui_pass "system" "system" 0
+launch_gui_pass "light" "light" 0 "light" "Light"
+launch_gui_pass "system" "system" 0 "system" "any"
 
 echo
 echo "== $pass passed, $fail failed =="

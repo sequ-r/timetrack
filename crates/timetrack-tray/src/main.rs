@@ -900,6 +900,22 @@ mod tests {
     #[test]
     fn week_total_formats_as_h_mm() {
         // Unpadded, unwrapped hours: a week may legally exceed 168h (§4).
+        // The tooltip uses the core's compact format, but its exact wording
+        // is still pinned here so a formatter regression cannot hide behind a
+        // generic "contains" check.
+        let text = |total_ms: i64| {
+            tooltip_text(&TooltipState {
+                total_ms,
+                projects: 1,
+                attention: false,
+            })
+        };
+        assert_eq!(text(0), "Week total 0m · 1 project");
+        assert_eq!(text(5 * 60_000), "Week total 5m · 1 project");
+        assert_eq!(text(75 * 60_000), "Week total 1h 15m · 1 project");
+        assert_eq!(text(25 * 3_600_000), "Week total 25h · 1 project");
+        assert_eq!(text(170 * 3_600_000), "Week total 170h · 1 project");
+        assert_eq!(text(-60_000), "Week total 0m · 1 project");
     }
 
     #[test]
@@ -908,17 +924,18 @@ mod tests {
         // duration read `1:15` in the tooltip and `1h 15m` in the menu --
         // and the one that was not in the core was the one that was not
         // shared.
-        let total = 75 * 60_000;
-        let text = tooltip_text(&super::TooltipState {
-            total_ms: total,
-            projects: 1,
-            attention: false,
-        });
-        let menu = timetrack_core::format_compact(total);
-        assert!(
-            text.contains(&menu),
-            "the tooltip and the menu agree: {text} vs {menu}"
-        );
+        for total in [0, 5 * 60_000, 75 * 60_000, 25 * 3_600_000] {
+            let text = tooltip_text(&super::TooltipState {
+                total_ms: total,
+                projects: 1,
+                attention: false,
+            });
+            let menu = timetrack_core::format_compact(total);
+            assert!(
+                text.contains(&format!("Week total {menu} ")),
+                "the tooltip uses the menu formatter for {total}ms: {text} vs {menu}"
+            );
+        }
     }
 
     #[test]
