@@ -385,8 +385,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.version.outputs.sha }}
+      # Only the three release artifacts belong in the published set; the
+      # reusable CI workflow's raw per-OS test artifacts (timetrack-windows,
+      # timetrack-macos) must never leak into dist and SHA256SUMS.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: TimeTrack-*
           path: dist
           merge-multiple: true
       - name: Write one checksum file for everything published
