@@ -1,8 +1,8 @@
 name: Set up the build environment
 description: >-
   Install system packages, a Rust toolchain and the crate registry cache. Both
-  workflows go through this, so the dependency list and the caching rule live
-  in one place instead of being repeated per job.
+  workflows go through this, so the dependency list, the toolchain pin and the
+  caching rule live in one place instead of being repeated per job.
 
 inputs:
   apt-packages:
@@ -17,6 +17,10 @@ inputs:
     description: Comma-separated rustup targets, e.g. x86_64-unknown-linux-musl.
     required: false
     default: ""
+  toolchain:
+    description: Rust toolchain version; pinned so CI builds the declared MSRV floor, not a moving stable.
+    required: false
+    default: "1.100.1"
   cache:
     description: Cache the crate registry across runs.
     required: false
@@ -25,6 +29,21 @@ inputs:
 runs:
   using: composite
   steps:
+    # The runner user must own the apt archive directory for actions/cache to
+    # restore into it; apt itself still runs through sudo.
+    - name: Own the apt archive cache
+      if: inputs.apt-packages != ''
+      shell: bash
+      run: sudo chown -R "$USER" /var/cache/apt/archives
+
+    - name: Cache apt archives
+      if: inputs.apt-packages != ''
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: /var/cache/apt/archives
+        key: apt-${{ runner.os }}-${{ hashFiles('.github/actions/setup/action.yml') }}
+        restore-keys: apt-${{ runner.os }}-
+
     - name: Install system packages
       if: inputs.apt-packages != ''
       shell: bash
@@ -32,8 +51,9 @@ runs:
         sudo apt-get update
         sudo apt-get install -y ${{ inputs.apt-packages }}
 
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
+        toolchain: ${{ inputs.toolchain }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
 
@@ -41,7 +61,7 @@ runs:
     # directory for this workspace runs to several gigabytes per job (gpui is
     # the bulk of it), and the whole repository gets 10 GB of cache, so caching
     # those would evict the registry caches that are actually cheap to reuse.
-    - uses: actions/cache@v5
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
       if: inputs.cache == 'true'
       with:
         path: |

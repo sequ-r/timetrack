@@ -16,6 +16,7 @@ cargo build --package timetrack-service     # the tray round-trip test spawns th
 cargo test --workspace --features timetrack-gui/portal-stub
 cargo clippy --workspace --all-targets --locked --features timetrack-gui/portal-stub -- -D warnings
 cargo fmt --all -- --check
+cargo deny check bans licenses sources     # deny.toml: bans/licenses/sources (needs cargo-deny)
 bash scripts/check-arch.sh                   # architecture rules + docs checks (scripts/check-docs.sh)
 bash scripts/e2e.sh                          # end-to-end rig against a real service
 bash scripts/gui-smoke.sh                    # headless Wayland GUI smoke (Sway + software Vulkan)

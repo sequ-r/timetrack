@@ -1,5 +1,6 @@
 [package]
 name = "timetrack-proto"
+publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

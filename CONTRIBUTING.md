@@ -4,7 +4,7 @@ This is the contributor guide: setup, checks, CI, releases and review rules. For
 
 ## Requirements
 
-- Rust 1.100 or newer (the crates are edition 2024; gpui 0.3.0 uses APIs stabilized in 1.100).
+- Rust 1.100 or newer (the crates are edition 2024; gpui 0.3.0 uses APIs stabilized in 1.100). CI pins the toolchain to 1.100.1 in `.github/actions/setup/action.yml` so builds track the declared floor rather than a moving `stable`.
 - On Linux the GUI additionally needs the system libraries gpui links against:
 
 ```sh
@@ -35,6 +35,7 @@ bash scripts/check-arch.sh
 cargo clippy --workspace --all-targets --locked --features timetrack-gui/portal-stub -- -D warnings
 cargo build --locked --package timetrack-service
 cargo test --workspace --locked --features timetrack-gui/portal-stub
+cargo deny check bans licenses sources   # requires cargo-deny; CI enforces deny.toml
 bash scripts/e2e.sh
 bash scripts/gui-smoke.sh
 ```
@@ -57,7 +58,7 @@ cargo llvm-cov --no-clean --workspace --features timetrack-gui/portal-stub --sum
 cargo llvm-cov report --html --output-dir coverage-html   # browsable per-line report
 ```
 
-CI runs the same commands in the non-blocking `coverage` job and uploads the HTML report as a run artifact. The per-crate breakdown lives in that job's output rather than being pinned in prose here, where it would go stale; suite counts likewise drift as tests are added.
+CI runs the same commands in the non-blocking `coverage` job, posts the summary to the workflow run's job summary, and uploads the HTML report as a run artifact. The per-crate breakdown lives in that job's output rather than being pinned in prose here, where it would go stale; suite counts likewise drift as tests are added.
 
 ## Documentation
 
@@ -78,11 +79,13 @@ Keep volatile facts (exact test counts, coverage percentages, "current version")
 
 ## CI and release pipeline
 
-CI runs the checks above on every pull request and on `main` (`.github/workflows/ci.yml`: rustfmt, arch checks, clippy, `cargo test --workspace`, then the service rig and the GUI smoke check, each job on its own so a red run names the one that failed). A failed smoke check uploads the screenshots and logs it took (`TT_SMOKE_ARTIFACTS`) as a run artifact. A push to `main` that touches the app (`crates/`, the manifests, the lockfile, `build-appimage.sh`, `data/`, `packaging/windows/`, `packaging/macos/`, `scripts/mint-version.sh`) then runs `release.yml`, which calls that workflow first and only afterwards mints the run's version, builds the AppImage, the Windows installer and the macOS disk image from it, tags the commit and publishes the release. Anything else runs the checks but mints no version. The version is the workspace manifest bumped past the latest tag — ordinary runs only ever move the patch, so to ship a minor or major, bump `version` in the root `Cargo.toml` yourself and the pipeline takes it as-is. Dispatching `release.yml` by hand runs the same build and verification with `dry_run` on by default, so the packaging path can be checked without cutting a release (or a tag).
+CI runs the checks above on every pull request (`.github/workflows/ci.yml`: rustfmt, arch checks, clippy, `cargo test --workspace`, `cargo deny check bans licenses sources`, the service rig and the GUI smoke check, each job on its own so a red run names the one that failed). The coverage and audit jobs are informational and post their output without gating. Docs-only pull requests still run rustfmt and arch checks (including the docs checks), while the heavy build steps are skipped with their required checks staying green. A failed smoke check uploads the screenshots and logs it took (`TT_SMOKE_ARTIFACTS`) as a run artifact. The weekly schedule runs only the audit and deny jobs, so new advisories surface without a push.
+
+Every push to `main` runs `release.yml`, which calls `ci.yml` once as its `checks` job (so a main push is not checked twice) and runs a `changes` gate. Only runtime changes — `crates/**` excluding test-only files (`tests.rs`, `tests/`, `testsupport.rs`), `Cargo.toml`, `Cargo.lock`, `build-appimage.sh`, `data/**`, `packaging/**`, `scripts/mint-version.sh` — mint the run's version, build the AppImage, the Windows installer and the macOS disk image, tag the commit and publish the release. Documentation and test-only changes run CI but release nothing. The signing and publishing jobs run under the protected `release` environment, which requires maintainer approval; dispatching `release.yml` by hand runs the same build and verification with `dry_run` on by default (from `main`), so the packaging path can be checked without cutting a release or tag. The version is the workspace manifest bumped past the latest tag — ordinary runs only ever move the patch, so to ship a minor or major, bump `version` in the root `Cargo.toml` yourself and the pipeline takes it as-is.
 
 ## Repository rules
 
-`main` is protected: no force-pushes, no deletions, signed commits, and green checks before a merge. `.github/workflows/ci.yml` is the single definition of green — rustfmt, arch checks, clippy, `cargo test --workspace`, the service end-to-end rig and the headless GUI smoke check. The coverage and audit jobs are informational and never block.
+`main` is protected: no force-pushes, no deletions, signed commits, and green checks before a merge. `.github/workflows/ci.yml` is the single definition of green — rustfmt, arch checks, clippy, `cargo test --workspace`, `cargo deny check bans licenses sources`, the service end-to-end rig, the headless GUI smoke check, and the Windows/macOS `cross` and `gui-native` jobs. The required contexts live in the repository ruleset; adding or changing them is a maintainer settings action, not a workflow edit. The coverage and audit jobs are informational and never block.
 
 Releases cut from `main` only, and only when the push touches the app itself (see the path list above). Each release mints its own version: the workspace manifest bumped past the latest tag, patch-only unless minor or major was raised in the root `Cargo.toml` by hand. The tag is pushed after the builds pass, so a failed run leaves nothing behind — and nothing is ever committed back: version bumps live only in the built artifacts.
 

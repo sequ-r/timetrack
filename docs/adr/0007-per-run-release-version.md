@@ -1,6 +1,6 @@
 # Every pipeline run cuts its own version
 
-Status: accepted.
+Status: accepted; amended by the later pipeline rework — `release.yml` now runs on every push to `main` and gates internally on runtime-file changes (docs and test-only changes do not release); see CONTRIBUTING.md.
 
 `release.yml` runs on every push to `main` (and on manual dispatch) and
 mints its own version per run: the greater of the workspace manifest and

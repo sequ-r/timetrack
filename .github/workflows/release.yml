@@ -18,8 +18,8 @@ name: release
 # checkout before compiling. Ordinary runs only ever move the patch; a
 # manually bumped minor or major in Cargo.toml ships as-is. The tag is
 # pushed only by `publish`, after the builds pass, so a failed run leaves
-# no tag behind -- and nothing is ever committed back: branch protection
-# takes the five checks on every `main` commit, and a bot-pushed bump would
+# no tag behind -- and nothing is ever committed back: the repository
+# ruleset requires checks on every `main` commit, and a bot-pushed bump would
 # have none.
 #
 # `workflow_dispatch` runs the same build and the same verification with
@@ -27,23 +27,17 @@ name: release
 # or release is created, which is how the packaging path can be checked
 # without cutting a version. Real releases cut from `main` only.
 #
-# The push trigger is limited to the files that can reach the image: only
-# those need a new tag. Anything else -- docs, the workflows themselves,
-# the test rigs -- is still checked by `ci.yml` on the same push, but
-# mints no version. A pipeline change is verified with a dispatch dry run.
+# Every push to main enters this workflow so CI runs exactly once there:
+# `checks` calls ci.yml as a reusable workflow, then the `changes` gate
+# decides whether anything release-relevant changed. Test-only files under
+# crates/ (tests.rs, tests/, testsupport.rs) and docs never mint a version or
+# build packages. Pipeline-only changes are verified with a dispatch dry run
+# from main (the signing and publish jobs use the protected `release`
+# environment).
 
 on:
   push:
     branches: [main]
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build-appimage.sh'
-      - 'data/**'
-      - 'packaging/windows/**'
-      - 'packaging/macos/**'
-      - 'scripts/mint-version.sh'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -59,16 +53,56 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   GUI_LIBS: libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig-dev
 
 jobs:
+  # Decide whether this push changed anything that can reach a shipped binary.
+  # Test-only files under crates/ and documentation do not trigger a release.
+  changes:
+    name: release relevance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.classify.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - id: classify
+        name: Classify changed files
+        shell: bash
+        run: |
+          relevant=true
+          if [ "${{ github.event_name }}" = "push" ]; then
+            before="${{ github.event.before }}"
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+              relevant=false
+              while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                case "$file" in
+                  *.md|docs/*) continue ;;
+                  */tests/*|*/tests.rs|*/testsupport.rs) continue ;;
+                esac
+                case "$file" in
+                  crates/*|Cargo.toml|Cargo.lock|build-appimage.sh|data/*|packaging/windows/*|packaging/macos/*|scripts/mint-version.sh)
+                    relevant=true
+                    break
+                    ;;
+                esac
+              done < <(git diff --name-only "$before" "${{ github.sha }}")
+            fi
+          fi
+          echo "release=$relevant" >> "$GITHUB_OUTPUT"
+
   # ci.yml is the single definition of what "green" means, so nothing
-  # publishes a tree that rustfmt, clippy, the tests, the e2e rig or the GUI
-  # smoke check reject.
+  # publishes a tree that rustfmt, arch checks, clippy, the tests, the e2e
+  # rig or the GUI smoke check reject. It runs here on every push to main, so
+  # a main push is checked once rather than once directly and once again in
+  # this workflow.
   checks:
     name: checks
     uses: ./.github/workflows/ci.yml
@@ -77,7 +111,8 @@ jobs:
   # checkout that takes the full clone.
   version:
     name: version
-    needs: checks
+    needs: [checks, changes]
+    if: needs.changes.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -85,7 +120,7 @@ jobs:
       tag: ${{ steps.mint.outputs.tag }}
       sha: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -108,7 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.version.outputs.sha }}
       # The tree at the tag still carries the previous version (the bump is
@@ -153,7 +188,7 @@ jobs:
           test -f TimeTrack-x86_64.AppImage.zsync
           strings TimeTrack-x86_64.AppImage \
             | grep -F 'gh-releases-zsync|sequ-r|timetrack|latest|TimeTrack-*x86_64.AppImage.zsync'
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: TimeTrack-x86_64.AppImage
           path: |
@@ -168,6 +203,7 @@ jobs:
   windows-installer:
     name: TimeTrack-Setup-x86_64.exe
     needs: [checks, version]
+    environment: release
     runs-on: windows-latest
     timeout-minutes: 60
     outputs:
@@ -178,7 +214,7 @@ jobs:
       # by a dispatch dry run.
       INNO_SHA256: 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.version.outputs.sha }}
       - name: Mint the release version
@@ -239,7 +275,7 @@ jobs:
             Start-Sleep -Milliseconds 500
           }
           if (Test-Path $app) { throw "uninstall left $app behind" }
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: TimeTrack-Setup-x86_64
           path: dist/TimeTrack-Setup-*.exe
@@ -255,12 +291,13 @@ jobs:
   macos-dmg:
     name: TimeTrack-macos.dmg
     needs: [checks, version]
+    environment: release
     runs-on: macos-latest
     timeout-minutes: 60
     outputs:
       signing_status: ${{ steps.build.outputs.signing_status }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.version.outputs.sha }}
       - name: Mint the release version
@@ -325,7 +362,7 @@ jobs:
             echo "Developer ID signed build verified"
           fi
           hdiutil detach /Volumes/TimeTrack
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: TimeTrack-macos-dmg
           path: dist/TimeTrack-*.dmg
@@ -339,13 +376,16 @@ jobs:
   publish:
     name: publish
     needs: [appimage, windows-installer, macos-dmg, version]
+    environment: release
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.version.outputs.sha }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
@@ -385,7 +425,7 @@ jobs:
             echo "All release artifacts are signed and notarized."
             echo "body=" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ inputs.dry_run }}
         with:
           name: release-assets
@@ -396,9 +436,9 @@ jobs:
       - name: Push the release tag
         if: ${{ !inputs.dry_run }}
         run: |
-          git tag '${{ needs.version.outputs.tag }}'
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' tag -a '${{ needs.version.outputs.tag }}' -m "TimeTrack ${{ needs.version.outputs.tag }}"
           git push origin tag '${{ needs.version.outputs.tag }}'
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         if: ${{ !inputs.dry_run }}
         with:
           tag_name: ${{ needs.version.outputs.tag }}

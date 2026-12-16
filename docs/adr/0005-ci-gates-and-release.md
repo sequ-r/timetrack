@@ -1,6 +1,6 @@
 # CI is the only gate, and the release calls it
 
-Status: accepted; updated by [0007](0007-per-run-release-version.md).
+Status: accepted; updated by [0007](0007-per-run-release-version.md) and by the later pipeline rework — `release.yml` runs on every push to `main`, calls `ci.yml` once, and gates version/build/publish on runtime-file changes (see CONTRIBUTING.md).
 
 `.github/workflows/ci.yml` is the only definition of a green tree -- rustfmt, clippy, `cargo test --workspace`, `scripts/e2e.sh` against a real service, and `scripts/gui-smoke.sh` driving the GUI on a headless X server -- and it runs on every pull request and on `main`, one job per check so a red run names the check that failed. `main` requires those five checks before a pull request can merge (an owner can still push past them: `enforce_admins` is off). `release.yml` calls the same workflow as a reusable one, so the AppImage builds and publishes only on a commit those jobs pass; `workflow_dispatch` on it is a dry run (build and verify, publish nothing, keep the artifacts) because the packaging path has to be checkable without cutting a version.
 

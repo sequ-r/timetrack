@@ -2,23 +2,29 @@ name: ci
 
 # The checks a change has to pass: rustfmt, arch + docs checks, clippy, the
 # unit tests, the service end-to-end rig, and the headless GUI smoke check.
-# This workflow is the only definition of them -- `release.yml` calls it, so
-# a tag publishes nothing until these jobs pass on the tagged commit.
+# This workflow is the single definition of green: pull requests run it
+# directly, and release.yml calls it as a reusable workflow on every push to
+# main (so a main push is checked once, not twice). A weekly schedule runs
+# only the advisory/deny jobs.
+#
+# Docs-only pull requests still run rustfmt and arch (which includes the docs
+# checks); the heavy build jobs run with their steps skipped so the stable
+# required check names stay green without spending build minutes.
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_call:
   workflow_dispatch:
+  schedule:
+    # Weekly advisory sweep (Monday 06:00 UTC): audit + deny only.
+    - cron: '0 6 * * 1'
 
 concurrency:
   # `github.workflow` is the caller's name inside a called workflow, so a
-  # direct run (`ci-...`) and release.yml's reuse of this workflow
-  # (`release-...`) never share a group: since the release now runs on every
-  # push to `main`, sharing one would make the two runs cancel each other on
-  # every merge. Cancelling only reaches runs of the same event on the same
-  # ref, which is what a superseded push or pull request update is.
+  # direct PR run (`ci-...`) and release.yml's reuse (`release-...`) never
+  # share a group: since release runs on push to main, sharing one would make
+  # the two cancel each other. Cancelling only reaches runs of the same event
+  # on the same ref, which is what a superseded push or pull request update is.
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
@@ -39,34 +45,87 @@ env:
   GUI_RIG: sway fonts-dejavu-core mesa-vulkan-drivers
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      checks: ${{ steps.classify.outputs.checks }}
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - id: classify
+        name: Classify changed files
+        shell: bash
+        run: |
+          checks=true
+          code=true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            checks=false
+            code=false
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$base"
+            fi
+            docs_only=true
+            changed=0
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              changed=$((changed + 1))
+              case "$file" in
+                *.md|docs/*) ;;
+                *) docs_only=false ;;
+              esac
+            done < <(git diff --name-only "$base" HEAD)
+            if [ "$changed" -gt 0 ] && [ "$docs_only" = true ]; then
+              code=false
+            fi
+          fi
+          echo "checks=$checks" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   fmt:
     name: rustfmt
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - if: needs.changes.outputs.checks == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.checks == 'true'
+        uses: ./.github/actions/setup
         with:
           components: rustfmt
           cache: "false" # formatting reads no dependencies
-      - run: cargo fmt --all -- --check
+      - if: needs.changes.outputs.checks == 'true'
+        run: cargo fmt --all -- --check
 
   arch:
     name: arch checks
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - run: bash scripts/check-arch.sh
+      - if: needs.changes.outputs.checks == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.checks == 'true'
+        uses: ./.github/actions/setup
+      - if: needs.changes.outputs.checks == 'true'
+        run: bash scripts/check-arch.sh
 
   clippy:
     name: clippy
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
         with:
           apt-packages: ${{ env.GUI_LIBS }}
           components: clippy
@@ -75,26 +134,34 @@ jobs:
       # The `portal-stub` feature compiles in the save-dialog stub the GUI
       # smoke check drives. It is on here so that code is linted, and it is
       # off in the release build, so a published binary has no stub to arm.
-      - run: cargo clippy --workspace --all-targets --locked --features timetrack-gui/portal-stub -- -D warnings
+      - if: needs.changes.outputs.code == 'true'
+        run: cargo clippy --workspace --all-targets --locked --features timetrack-gui/portal-stub -- -D warnings
 
   test:
     name: cargo test
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
         with:
           apt-packages: ${{ env.GUI_LIBS }}
       # `cargo test` compiles each binary's *test harness*, not the binary: the
       # tray's round-trip test (crates/timetrack-tray/tests/real_service.rs)
       # spawns `target/debug/timetrack-service`, so build it first, exactly as
       # that test's own failure message says to.
-      - run: cargo build --locked --package timetrack-service
-      - run: cargo test --workspace --locked --features timetrack-gui/portal-stub
+      - if: needs.changes.outputs.code == 'true'
+        run: cargo build --locked --package timetrack-service
+      - if: needs.changes.outputs.code == 'true'
+        run: cargo test --workspace --locked --features timetrack-gui/portal-stub
 
   coverage:
     name: coverage (informational)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Informational only (#111): the number exists so it can be watched, not
@@ -104,12 +171,12 @@ jobs:
     # see "Coverage" in CONTRIBUTING.md.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup
         with:
           apt-packages: ${{ env.GUI_LIBS }}
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
       # The tray round-trip test spawns the real binaries from the profile
       # directory next to its test executable. Under llvm-cov that is
       # `target/llvm-cov-target/debug/`, and llvm-cov cleans that directory
@@ -119,11 +186,24 @@ jobs:
       - run: >-
           cargo build --locked --package timetrack-service
           --package timetrack-tray --target-dir target/llvm-cov-target
-      - run: >-
-          cargo llvm-cov --no-clean --workspace --locked
-          --features timetrack-gui/portal-stub --summary-only
+      - name: Measure coverage
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo llvm-cov --no-clean --workspace --locked \
+            --features timetrack-gui/portal-stub --summary-only \
+            | tee "$RUNNER_TEMP/coverage-summary.txt"
+      - name: Add coverage summary to the job summary
+        if: always()
+        run: |
+          {
+            echo '## Coverage (informational)'
+            echo '```text'
+            cat "$RUNNER_TEMP/coverage-summary.txt" 2>/dev/null || echo 'coverage run did not produce a summary'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - run: cargo llvm-cov report --html --output-dir coverage-html
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: coverage-html
@@ -138,48 +218,72 @@ jobs:
     # dependencies (gpui's tree, mostly) cannot always be fixed from here,
     # so `continue-on-error` keeps an unfixable advisory from reddening a
     # change, and this job is deliberately absent from the branch-protection
-    # required checks. The findings still show on every run. The job reads
-    # only the lockfile, so it needs no toolchain or system packages.
+    # required checks. The findings still show on every run, and the weekly
+    # schedule runs it even without a push. The job reads only the lockfile,
+    # so it needs no toolchain or system packages.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@cargo-audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: taiki-e/install-action@b1a876d7afccaaeecc95516ca36439b46005409f # cargo-audit
       - run: cargo audit
+
+  deny:
+    name: deny (bans, licenses, sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup
+      - uses: taiki-e/install-action@6020ccea4c571552a930a0fd64cc1df0ae84c6a3 # cargo-deny
+      # Blocking checks from deny.toml: bans (the workspace tokio ban),
+      # license policy and allowed sources. Advisories stay with cargo audit
+      # because transitive advisories cannot always be fixed from here.
+      - run: cargo deny check bans licenses sources
 
   e2e:
     name: e2e (service on a private socket)
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
       # The rig drives the release binaries, matching how the docs tell a
       # person to run them. Neither the CLI nor the service pulls in gpui, so
       # this build is a fraction of the GUI one.
-      - run: cargo build --release --locked --package timetrack-cli --package timetrack-service
-      - run: bash scripts/e2e.sh
+      - if: needs.changes.outputs.code == 'true'
+        run: cargo build --release --locked --package timetrack-cli --package timetrack-service
+      - if: needs.changes.outputs.code == 'true'
+        run: bash scripts/e2e.sh
 
   gui-smoke:
     name: gui-smoke (headless GUI)
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      - if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
         with:
           apt-packages: ${{ env.GUI_LIBS }} ${{ env.GUI_RIG }}
       # Build release binaries for the Wayland smoke check.
-      - run: >-
+      - if: needs.changes.outputs.code == 'true'
+        run: >-
           cargo build --release --locked
           --package timetrack-gui --package timetrack-service --package timetrack-cli
       - name: Run the Wayland GUI smoke check
+        if: needs.changes.outputs.code == 'true'
         env:
           # A failed run copies its logs here for the step below: the runner's
           # own /tmp does not outlive the job.
           TT_SMOKE_ARTIFACTS: ${{ runner.temp }}/gui-smoke-artifacts
         run: bash scripts/gui-smoke.sh
-      - uses: actions/upload-artifact@v7
-        if: failure()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure() && needs.changes.outputs.code == 'true'
         with:
           name: gui-smoke-failure
           path: ${{ runner.temp }}/gui-smoke-artifacts
@@ -195,6 +299,7 @@ jobs:
     # backends compile and pass there (the dbusmenu suites stay Linux-only
     # behind `cfg`, like the portal code). The GUI has its own job below,
     # because it needs a launch check, not just a test run.
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
@@ -202,28 +307,32 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - run: >-
+      - if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
+      - if: needs.changes.outputs.code == 'true'
+        run: >-
           cargo test --locked
           --package timetrack-core --package timetrack-store
           --package timetrack-proto --package timetrack-service
           --package timetrack-cli --package timetrack-tray
       # Per-OS packaging, v1 (§16): the portable stack as raw binaries.
-      # Installers/app bundles wait for the GUI/tray ports; the AppImage
-      # remains the Linux install (ADR 0008 as scoped by ADR 0013).
-      - run: >-
+      # Installers/app bundles come from release.yml; the raw artifacts are
+      # kept for manual dry runs only.
+      - if: needs.changes.outputs.code == 'true'
+        run: >-
           cargo build --release --locked
           --package timetrack-cli --package timetrack-service
-      - uses: actions/upload-artifact@v7
-        if: matrix.os == 'windows-latest'
+      - if: needs.changes.outputs.code == 'true' && github.event_name == 'workflow_dispatch' && matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: timetrack-windows
           path: |
             target/release/timetrack.exe
             target/release/timetrack-service.exe
-      - uses: actions/upload-artifact@v7
-        if: matrix.os == 'macos-latest'
+      - if: needs.changes.outputs.code == 'true' && github.event_name == 'workflow_dispatch' && matrix.os == 'macos-latest'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: timetrack-macos
           path: |
@@ -240,12 +349,9 @@ jobs:
     # the pixel authority. Debug binaries keep this conservative: nothing
     # here measures paint, so release buys nothing but build minutes.
     #
-    # Making these contexts merge-blocking is a maintainer settings action,
-    # not a change to this file: add `gui-native (windows-latest)` and
-    # `gui-native (macos-latest)` to the branch ruleset's required checks
-    # in the repository settings once this job is green. Nothing in this
-    # workflow can add itself to that ruleset, so until a maintainer does
-    # that settings step the job only reports -- it does not block a merge.
+    # Both gui-native contexts are required checks in the main ruleset, as
+    # are cross's. (Adding or changing required checks is a maintainer
+    # settings action; this workflow cannot edit the ruleset itself.)
     #
     # Manual matrix -- what this job does NOT drive. There is no synthetic
     # pointer/keyboard rig on these runners (Linux has XTest; neither
@@ -262,6 +368,7 @@ jobs:
     #      it for good (it stays gone after `refresh`).
     # The Linux gui-smoke job drives the same quick-add paths with real
     # clicks/keys and pixels; it remains the authority for them.
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
@@ -269,10 +376,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - run: >-
+      - if: needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
+      - if: needs.changes.outputs.code == 'true'
+        run: >-
           cargo build --locked
           --package timetrack-gui --package timetrack-service --package timetrack-cli
-      - run: cargo test --locked --package timetrack-gui
-      - run: bash scripts/gui-launch-smoke.sh
+      - if: needs.changes.outputs.code == 'true'
+        run: cargo test --locked --package timetrack-gui
+      - if: needs.changes.outputs.code == 'true'
+        run: bash scripts/gui-launch-smoke.sh

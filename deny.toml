@@ -1,5 +1,13 @@
 [graph]
 all-features = false
+# The graph spans the three desktop targets TimeTrack ships for. gpui's wasm
+# backend (gpui_platform_web -> wasm-bindgen-futures) pulls tokio for the web
+# only, which must not mask or trip the desktop ban below.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+]
 
 [advisories]
 ignore = []
@@ -19,11 +27,17 @@ allow = [
     "BSL-1.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
+    "0BSD",
+    "Unlicense",
 ]
 
 [bans]
 multiple-versions = "allow"
+# Workspace-internal path dependencies carry no version; every workspace crate
+# sets publish = false so the allow is limited to crates that cannot reach
+# crates.io.
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     { name = "tokio", reason = "Workspace forbids tokio (ADR 0013 / root Cargo.toml)" },
 ]

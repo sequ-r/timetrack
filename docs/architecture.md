@@ -56,6 +56,7 @@ The service alone opens `store.db` (SQLite, bundled, WAL mode, `synchronous = FU
 3. Production modules stay at or under 900 non-test lines; four legacy modules are allowlisted for decomposition (`core/src/ics.rs`, `service/src/caldav.rs`, `service/src/sync/merge.rs`, `proto/src/lib.rs`).
 4. Dependency boundaries: no `zbus` 6 in the service, and no `tokio` anywhere in the workspace.
 5. Documentation checks via `scripts/check-docs.sh`: relative links and anchors resolve, every ADR has a `Status:` line and an index entry, and retired phrases stay out of current docs.
+6. CI's `deny` job runs `cargo deny check bans licenses sources` against `deny.toml`, enforcing the workspace `tokio` ban, the license allowlist and allowed registries over the desktop target graph.
 
 The CLI reference `docs/cli.md` is snapshot-tested against clap's help output in `crates/timetrack-cli/src/tests.rs`.
 
