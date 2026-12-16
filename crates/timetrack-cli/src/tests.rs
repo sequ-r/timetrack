@@ -1711,7 +1711,11 @@ fn cli_reference_is_up_to_date() {
         std::fs::write(&path, generated).expect("write docs/cli.md");
         return;
     }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    // Git for Windows may check the file out with CRLF; the generator always
+    // emits LF, so normalize before comparing.
+    let committed = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
     assert_eq!(
         committed, generated,
         "docs/cli.md is out of date; regenerate with `UPDATE_CLI_DOCS=1 cargo test -p timetrack-cli cli_reference_is_up_to_date`"
