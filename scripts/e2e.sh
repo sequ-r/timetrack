@@ -584,13 +584,28 @@ for idx, row in enumerate(rows, start=2):
     try:
         start = datetime.datetime.fromisoformat(row["started_at"])
         end = datetime.datetime.fromisoformat(row["ended_at"])
-        secs = int((end - start).total_seconds())
-        h, rem = divmod(secs, 3600)
-        m, s = divmod(rem, 60)
-        if row.get("duration_hms") != "%02d:%02d:%02d" % (h, m, s):
-            problems.append("row %d duration_hms mismatch" % idx)
+        endpoint_diff = int((end - start).total_seconds())
+        m_hms = re.fullmatch(r"(\d+):([0-5]\d):([0-5]\d)", row.get("duration_hms", ""))
+        if not m_hms:
+            problems.append("row %d duration_hms=%r not HH:MM:SS" % (idx, row.get("duration_hms")))
+            continue
+        h, m, s = map(int, m_hms.groups())
+        duration_secs = h * 3600 + m * 60 + s
+        # Timestamps are displayed whole seconds while stored intervals keep
+        # milliseconds, so truncating both endpoints can differ from the
+        # floored duration by at most one second.
+        if abs(duration_secs - endpoint_diff) > 1:
+            problems.append(
+                "row %d duration_hms %s vs endpoint difference %ds"
+                % (idx, row["duration_hms"], endpoint_diff)
+            )
+        if row.get("duration_minutes") != str(duration_secs // 60):
+            problems.append(
+                "row %d duration_minutes %r != %d"
+                % (idx, row.get("duration_minutes"), duration_secs // 60)
+            )
     except Exception as exc:
-        problems.append("row %d unparseable timestamps: %s" % (idx, exc))
+        problems.append("row %d unparseable row: %s" % (idx, exc))
 print("ok" if not problems else ";".join(problems))
 PY
 ); then
