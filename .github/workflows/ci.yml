@@ -236,7 +236,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: taiki-e/install-action@b1a876d7afccaaeecc95516ca36439b46005409f # cargo-audit
+      - uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-audit
       - run: cargo audit
 
   deny:
@@ -246,7 +246,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup
-      - uses: taiki-e/install-action@6020ccea4c571552a930a0fd64cc1df0ae84c6a3 # cargo-deny
+      - uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-deny
       # Blocking checks from deny.toml: bans (the workspace tokio ban),
       # license policy and allowed sources. Advisories stay with cargo audit
       # because transitive advisories cannot always be fixed from here.
