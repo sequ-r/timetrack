@@ -255,8 +255,40 @@ jobs:
               print(f"No open PR targeting main matched head SHA '{HEAD_SHA}'.")
               sys.exit(0)
 
+          ENABLE_AUTO_MERGE_MUTATION = """
+          mutation($prId: ID!, $headOid: GitObjectID!) {
+            enablePullRequestAutoMerge(input: {
+              pullRequestId: $prId,
+              mergeMethod: SQUASH,
+              expectedHeadOid: $headOid
+            }) {
+              pullRequest {
+                number
+                autoMergeRequest { enabledAt }
+              }
+            }
+          }
+          """
+
+          DISABLE_AUTO_MERGE_MUTATION = """
+          mutation($prId: ID!) {
+            disablePullRequestAutoMerge(input: { pullRequestId: $prId }) {
+              pullRequest { number }
+            }
+          }
+          """
+
+          MERGE_STATE_QUERY = """
+          query($prId: ID!) {
+            node(id: $prId) {
+              ... on PullRequest { mergeStateStatus }
+            }
+          }
+          """
+
           for pr in candidates:
               number = pr["number"]
+              node_id = pr["node_id"]
               head_sha = pr["head"]["sha"]
               auto_merge_enabled = pr.get("auto_merge") is not None
               eligible, reason = evaluate_pr(pr)
@@ -272,15 +304,14 @@ jobs:
               if eligible:
                   res = run_gh(
                       [
-                          "pr",
-                          "merge",
-                          str(number),
-                          "--repo",
-                          REPO,
-                          "--auto",
-                          "--squash",
-                          "--match-head-commit",
-                          head_sha,
+                          "api",
+                          "graphql",
+                          "-F",
+                          f"prId={node_id}",
+                          "-F",
+                          f"headOid={head_sha}",
+                          "-f",
+                          f"query={ENABLE_AUTO_MERGE_MUTATION}",
                       ],
                       WRITE_TOKEN,
                       check=False,
@@ -289,29 +320,33 @@ jobs:
                   if res.returncode == 0:
                       print(f"Enabled squash auto-merge for PR #{number} ({reason}).")
                   elif "clean status" in combined.lower():
-                      state = gh_json(
-                          [
-                              "pr",
-                              "view",
-                              str(number),
-                              "--repo",
-                              REPO,
-                              "--json",
-                              "mergeStateStatus",
-                          ],
-                          WRITE_TOKEN,
-                      ).get("mergeStateStatus", "")
+                      state = (
+                          gh_json(
+                              [
+                                  "api",
+                                  "graphql",
+                                  "-F",
+                                  f"prId={node_id}",
+                                  "-f",
+                                  f"query={MERGE_STATE_QUERY}",
+                              ],
+                              READ_TOKEN,
+                          )
+                          .get("data", {})
+                          .get("node", {})
+                          .get("mergeStateStatus", "")
+                      )
                       if state == "CLEAN":
                           run_gh(
                               [
-                                  "pr",
-                                  "merge",
-                                  str(number),
-                                  "--repo",
-                                  REPO,
-                                  "--squash",
-                                  "--match-head-commit",
-                                  head_sha,
+                                  "api",
+                                  "-X",
+                                  "PUT",
+                                  f"repos/{REPO}/pulls/{number}/merge",
+                                  "-f",
+                                  "merge_method=squash",
+                                  "-f",
+                                  f"sha={head_sha}",
                               ],
                               WRITE_TOKEN,
                           )
@@ -327,7 +362,14 @@ jobs:
                       sys.exit(1)
               elif auto_merge_enabled:
                   run_gh(
-                      ["pr", "merge", str(number), "--repo", REPO, "--disable-auto"],
+                      [
+                          "api",
+                          "graphql",
+                          "-F",
+                          f"prId={node_id}",
+                          "-f",
+                          f"query={DISABLE_AUTO_MERGE_MUTATION}",
+                      ],
                       WRITE_TOKEN,
                   )
                   print(f"::notice::Disabled auto-merge for PR #{number}: {reason}")
