@@ -188,7 +188,9 @@ jobs:
         with:
           apt-packages: ${{ env.GUI_LIBS }}
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov
       # The tray round-trip test spawns the real binaries from the profile
       # directory next to its test executable. Under llvm-cov that is
       # `target/llvm-cov-target/debug/`, and llvm-cov cleans that directory
@@ -236,7 +238,9 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: taiki-e/install-action@b1a876d7afccaaeecc95516ca36439b46005409f # cargo-audit
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit
       - run: cargo audit
 
   deny:
@@ -246,7 +250,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup
-      - uses: taiki-e/install-action@6020ccea4c571552a930a0fd64cc1df0ae84c6a3 # cargo-deny
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny
       # Blocking checks from deny.toml: bans (the workspace tokio ban),
       # license policy and allowed sources. Advisories stay with cargo audit
       # because transitive advisories cannot always be fixed from here.
