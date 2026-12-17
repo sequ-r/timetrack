@@ -1,0 +1,173 @@
+name: auto-merge
+
+# Enables GitHub's native auto-merge (squash) for pull requests into `main`
+# from trusted repository collaborators and allowlisted bots once all required
+# checks in `main-branch-protection` pass:
+#
+#   - Collaborators (`OWNER`, `MEMBER`, `COLLABORATOR`) on same-repo branches
+#     with GitHub-verified (signed) commits on every commit in the PR.
+#   - `dependabot[bot]` for `semver-patch` and `semver-minor` updates only
+#     (major updates and untyped SHA bumps stay manual for human review).
+#   - `github-actions[bot]` on same-repo branches with verified commits.
+#
+# Why `pull_request_target`: Dependabot PRs do not receive repository secrets
+# on `pull_request`. This workflow never checks out PR code and passes all
+# event fields via `env:` to prevent script injection.
+#
+# Why `AUTO_MERGE_TOKEN`: PRs merged (or queued for auto-merge) with the
+# default `GITHUB_TOKEN` do not trigger `release.yml` (`on: push` to `main`)
+# and cannot satisfy the `update` restriction in `main-branch-protection`.
+# Configure a fine-grained PAT repository secret named `AUTO_MERGE_TOKEN`
+# scoped to this repository with `Contents: Read and write` and
+# `Pull requests: Read and write` (see CONTRIBUTING.md).
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  auto-merge:
+    name: auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - id: dependabot-metadata
+        name: Fetch Dependabot metadata
+        if: >-
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.draft
+        continue-on-error: true
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Evaluate eligibility and configure auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
+          READ_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
+          COMMIT_COUNT: ${{ github.event.pull_request.commits }}
+          DEPENDABOT_UPDATE_TYPE: ${{ steps.dependabot-metadata.outputs.update-type }}
+          AUTO_MERGE_ENABLED: ${{ github.event.pull_request.auto_merge != null }}
+        run: |
+          set -euo pipefail
+
+          eligible=false
+          reason=""
+
+          if [ "$BASE_REF" != "main" ]; then
+            reason="target branch '$BASE_REF' is not main"
+          elif [ "$PR_DRAFT" = "true" ]; then
+            reason="pull request is a draft"
+          elif [ "$HEAD_REPO" != "$REPO" ]; then
+            reason="head branch is from an external repository ('$HEAD_REPO')"
+          else
+            case "$AUTHOR_LOGIN" in
+              "dependabot[bot]")
+                case "$DEPENDABOT_UPDATE_TYPE" in
+                  version-update:semver-patch|version-update:semver-minor)
+                    eligible=true
+                    reason="dependabot[bot] ($DEPENDABOT_UPDATE_TYPE)"
+                    ;;
+                  *)
+                    reason="dependabot update type '${DEPENDABOT_UPDATE_TYPE:-unknown}' requires manual review"
+                    ;;
+                esac
+                ;;
+              "github-actions[bot]")
+                eligible=true
+                reason="allowlisted bot ($AUTHOR_LOGIN)"
+                ;;
+              *)
+                if [ "$AUTHOR_TYPE" = "User" ]; then
+                  case "$AUTHOR_ASSOC" in
+                    OWNER|MEMBER|COLLABORATOR)
+                      eligible=true
+                      reason="verified collaborator ($AUTHOR_LOGIN, $AUTHOR_ASSOC)"
+                      ;;
+                    *)
+                      reason="author '$AUTHOR_LOGIN' ($AUTHOR_ASSOC) is not a repository collaborator"
+                      ;;
+                  esac
+                else
+                  reason="author '$AUTHOR_LOGIN' ($AUTHOR_TYPE / $AUTHOR_ASSOC) is not in the auto-merge allowlist"
+                fi
+                ;;
+            esac
+          fi
+
+          # Require every commit in the PR to carry a GitHub-verified signature
+          # (matches `required_signatures` in main-branch-protection).
+          if [ "$eligible" = "true" ]; then
+            if ! [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]] || [ "$COMMIT_COUNT" -lt 1 ] || [ "$COMMIT_COUNT" -gt 250 ]; then
+              eligible=false
+              reason="commit count ($COMMIT_COUNT) cannot be fully signature-verified"
+            else
+              commits_json="$(GH_TOKEN="$READ_TOKEN" gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/commits")"
+              fetched_count="$(printf '%s' "$commits_json" | jq 'add | length')"
+              unverified_count="$(printf '%s' "$commits_json" | jq 'add | map(select(.commit.verification.verified != true)) | length')"
+              last_sha="$(printf '%s' "$commits_json" | jq -r 'add | last.sha // ""')"
+
+              if [ "$fetched_count" != "$COMMIT_COUNT" ]; then
+                eligible=false
+                reason="commit count changed during verification ($fetched_count vs $COMMIT_COUNT)"
+              elif [ "$last_sha" != "$HEAD_SHA" ]; then
+                eligible=false
+                reason="head commit changed during verification ($last_sha vs $HEAD_SHA)"
+              elif [ "$unverified_count" -gt 0 ]; then
+                eligible=false
+                reason="$unverified_count of $fetched_count commit(s) lack a GitHub-verified signature"
+              fi
+            fi
+          fi
+
+          echo "PR #${PR_NUMBER}: eligible=${eligible} (${reason})"
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice::AUTO_MERGE_TOKEN secret is not configured; skipping auto-merge (eligible=${eligible}: ${reason})."
+            exit 0
+          fi
+
+          if [ "$eligible" = "true" ]; then
+            if out="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA" 2>&1)"; then
+              echo "Enabled squash auto-merge for PR #${PR_NUMBER} (${reason})."
+            elif printf '%s' "$out" | grep -qi "clean status"; then
+              # When a PR already satisfies all required checks (for example,
+              # a draft marked ready after CI finished), GitHub rejects
+              # `--auto` with "Pull request is in clean status". Confirm
+              # GitHub itself reports CLEAN before squash-merging.
+              merge_state="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeStateStatus --jq .mergeStateStatus)"
+              if [ "$merge_state" = "CLEAN" ]; then
+                gh pr merge "$PR_NUMBER" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA"
+                echo "Squash-merged already-clean PR #${PR_NUMBER} (${reason})."
+              else
+                echo "::notice::PR #${PR_NUMBER} mergeStateStatus is '${merge_state}'; skipping direct merge."
+              fi
+            else
+              echo "::error::Failed to enable auto-merge for PR #${PR_NUMBER}: ${out}"
+              exit 1
+            fi
+          elif [ "$AUTO_MERGE_ENABLED" = "true" ]; then
+            gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto
+            echo "::notice::Disabled auto-merge for PR #${PR_NUMBER}: ${reason}"
+          else
+            echo "Auto-merge not enabled for PR #${PR_NUMBER}: ${reason}"
+          fi
