@@ -1,18 +1,20 @@
 name: auto-merge
 
-# Enables GitHub's native auto-merge (squash) for pull requests into `main`
-# from trusted repository collaborators and allowlisted bots once all required
-# checks in `main-branch-protection` pass:
+# Automatically squash-merges (or enables GitHub auto-merge on) pull requests
+# into `main` once the `ci` workflow succeeds, restricted to verified
+# collaborators and allowlisted bots:
 #
 #   - Collaborators (`OWNER`, `MEMBER`, `COLLABORATOR`) on same-repo branches
 #     with GitHub-verified (signed) commits on every commit in the PR.
-#   - `dependabot[bot]` for `semver-patch` and `semver-minor` updates only
-#     (major updates and untyped SHA bumps stay manual for human review).
+#   - `dependabot[bot]` for non-breaking updates only: `semver-patch`, or
+#     `semver-minor` on `>=1.x` versions (`0.x` minor bumps, majors, and
+#     untyped SHA bumps stay manual for human review).
 #   - `github-actions[bot]` on same-repo branches with verified commits.
 #
-# Why `pull_request_target`: Dependabot PRs do not receive repository secrets
-# on `pull_request`. This workflow never checks out PR code and passes all
-# event fields via `env:` to prevent script injection.
+# Why `workflow_run` (not `pull_request_target`): GitHub blocks
+# `pull_request_target` by default on public repositories (since 2026-12-02).
+# `workflow_run` runs from `main` after `ci` passes, has access to
+# `AUTO_MERGE_TOKEN` even for Dependabot PRs, and never checks out PR code.
 #
 # Why `AUTO_MERGE_TOKEN`: PRs merged (or queued for auto-merge) with the
 # default `GITHUB_TOKEN` do not trigger `release.yml` (`on: push` to `main`)
@@ -22,13 +24,19 @@ name: auto-merge
 # `Pull requests: Read and write` (see CONTRIBUTING.md).
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to evaluate for auto-merge
+        required: true
+        type: string
 
 concurrency:
-  group: auto-merge-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: auto-merge-${{ github.event.workflow_run.head_sha || inputs.pr_number }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -37,137 +45,292 @@ permissions:
 jobs:
   auto-merge:
     name: auto-merge
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - id: dependabot-metadata
-        name: Fetch Dependabot metadata
-        if: >-
-          github.event.pull_request.user.login == 'dependabot[bot]' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          !github.event.pull_request.draft
-        continue-on-error: true
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Evaluate eligibility and configure auto-merge
+      - name: Evaluate eligibility and merge or enable auto-merge
         env:
           GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
           READ_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
-          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
-          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
-          COMMIT_COUNT: ${{ github.event.pull_request.commits }}
-          DEPENDABOT_UPDATE_TYPE: ${{ steps.dependabot-metadata.outputs.update-type }}
-          AUTO_MERGE_ENABLED: ${{ github.event.pull_request.auto_merge != null }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
         run: |
-          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
 
-          eligible=false
-          reason=""
+          REPO = os.environ["REPO"]
+          EVENT_NAME = os.environ["EVENT_NAME"]
+          HEAD_SHA = os.environ.get("HEAD_SHA", "").strip()
+          INPUT_PR_NUMBER = os.environ.get("INPUT_PR_NUMBER", "").strip()
+          READ_TOKEN = os.environ["READ_TOKEN"]
+          WRITE_TOKEN = os.environ.get("GH_TOKEN", "").strip()
 
-          if [ "$BASE_REF" != "main" ]; then
-            reason="target branch '$BASE_REF' is not main"
-          elif [ "$PR_DRAFT" = "true" ]; then
-            reason="pull request is a draft"
-          elif [ "$HEAD_REPO" != "$REPO" ]; then
-            reason="head branch is from an external repository ('$HEAD_REPO')"
-          else
-            case "$AUTHOR_LOGIN" in
-              "dependabot[bot]")
-                case "$DEPENDABOT_UPDATE_TYPE" in
-                  version-update:semver-patch|version-update:semver-minor)
-                    eligible=true
-                    reason="dependabot[bot] ($DEPENDABOT_UPDATE_TYPE)"
-                    ;;
-                  *)
-                    reason="dependabot update type '${DEPENDABOT_UPDATE_TYPE:-unknown}' requires manual review"
-                    ;;
-                esac
-                ;;
-              "github-actions[bot]")
-                eligible=true
-                reason="allowlisted bot ($AUTHOR_LOGIN)"
-                ;;
-              *)
-                if [ "$AUTHOR_TYPE" = "User" ]; then
-                  case "$AUTHOR_ASSOC" in
-                    OWNER|MEMBER|COLLABORATOR)
-                      eligible=true
-                      reason="verified collaborator ($AUTHOR_LOGIN, $AUTHOR_ASSOC)"
-                      ;;
-                    *)
-                      reason="author '$AUTHOR_LOGIN' ($AUTHOR_ASSOC) is not a repository collaborator"
-                      ;;
-                  esac
-                else
-                  reason="author '$AUTHOR_LOGIN' ($AUTHOR_TYPE / $AUTHOR_ASSOC) is not in the auto-merge allowlist"
-                fi
-                ;;
-            esac
-          fi
 
-          # Require every commit in the PR to carry a GitHub-verified signature
-          # (matches `required_signatures` in main-branch-protection).
-          if [ "$eligible" = "true" ]; then
-            if ! [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]] || [ "$COMMIT_COUNT" -lt 1 ] || [ "$COMMIT_COUNT" -gt 250 ]; then
-              eligible=false
-              reason="commit count ($COMMIT_COUNT) cannot be fully signature-verified"
-            else
-              commits_json="$(GH_TOKEN="$READ_TOKEN" gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/commits")"
-              fetched_count="$(printf '%s' "$commits_json" | jq 'add | length')"
-              unverified_count="$(printf '%s' "$commits_json" | jq 'add | map(select(.commit.verification.verified != true)) | length')"
-              last_sha="$(printf '%s' "$commits_json" | jq -r 'add | last.sha // ""')"
+          def run_gh(args, token, check=True):
+              env = os.environ.copy()
+              env["GH_TOKEN"] = token
+              res = subprocess.run(
+                  ["gh", *args],
+                  env=env,
+                  text=True,
+                  capture_output=True,
+              )
+              if check and res.returncode != 0:
+                  raise RuntimeError(
+                      f"gh {' '.join(args)} failed ({res.returncode}): "
+                      f"{(res.stderr or res.stdout).strip()}"
+                  )
+              return res
 
-              if [ "$fetched_count" != "$COMMIT_COUNT" ]; then
-                eligible=false
-                reason="commit count changed during verification ($fetched_count vs $COMMIT_COUNT)"
-              elif [ "$last_sha" != "$HEAD_SHA" ]; then
-                eligible=false
-                reason="head commit changed during verification ($last_sha vs $HEAD_SHA)"
-              elif [ "$unverified_count" -gt 0 ]; then
-                eligible=false
-                reason="$unverified_count of $fetched_count commit(s) lack a GitHub-verified signature"
-              fi
-            fi
-          fi
 
-          echo "PR #${PR_NUMBER}: eligible=${eligible} (${reason})"
+          def gh_json(args, token=READ_TOKEN):
+              return json.loads(run_gh(args, token).stdout)
 
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::notice::AUTO_MERGE_TOKEN secret is not configured; skipping auto-merge (eligible=${eligible}: ${reason})."
-            exit 0
-          fi
 
-          if [ "$eligible" = "true" ]; then
-            if out="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA" 2>&1)"; then
-              echo "Enabled squash auto-merge for PR #${PR_NUMBER} (${reason})."
-            elif printf '%s' "$out" | grep -qi "clean status"; then
-              # When a PR already satisfies all required checks (for example,
-              # a draft marked ready after CI finished), GitHub rejects
-              # `--auto` with "Pull request is in clean status". Confirm
-              # GitHub itself reports CLEAN before squash-merging.
-              merge_state="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeStateStatus --jq .mergeStateStatus)"
-              if [ "$merge_state" = "CLEAN" ]; then
-                gh pr merge "$PR_NUMBER" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA"
-                echo "Squash-merged already-clean PR #${PR_NUMBER} (${reason})."
-              else
-                echo "::notice::PR #${PR_NUMBER} mergeStateStatus is '${merge_state}'; skipping direct merge."
-              fi
-            else
-              echo "::error::Failed to enable auto-merge for PR #${PR_NUMBER}: ${out}"
-              exit 1
-            fi
-          elif [ "$AUTO_MERGE_ENABLED" = "true" ]; then
-            gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto
-            echo "::notice::Disabled auto-merge for PR #${PR_NUMBER}: ${reason}"
-          else
-            echo "Auto-merge not enabled for PR #${PR_NUMBER}: ${reason}"
-          fi
+          def parse_dependabot_entries(message: str):
+              match = re.search(r"\n---\n(.*?)\n\.\.\.(?:\n|$)", message, re.S)
+              if not match:
+                  return None
+              block = match.group(1)
+              if "updated-dependencies:" not in block:
+                  return None
+              after = block.split("updated-dependencies:", 1)[1]
+              raw_entries = re.split(r"\n-\s+", "\n" + after.strip())[1:]
+              if not raw_entries:
+                  return None
+              parsed = []
+              for entry in raw_entries:
+                  ut = re.search(r"(?:^|\n)\s*update-type:\s*(\S+)", entry)
+                  ver = re.search(r"(?:^|\n)\s*dependency-version:\s*(\S+)", entry)
+                  name = re.search(r"(?:^|\n)\s*dependency-name:\s*(\S+)", entry)
+                  parsed.append(
+                      {
+                          "name": name.group(1) if name else "unknown",
+                          "version": ver.group(1).strip("'\"") if ver else "",
+                          "update_type": ut.group(1).strip("'\"") if ut else "",
+                      }
+                  )
+              return parsed
+
+
+          def dependabot_entry_is_non_breaking(entry):
+              ut = entry["update_type"]
+              ver = entry["version"]
+              if ut == "version-update:semver-patch":
+                  return True
+              if ut == "version-update:semver-minor":
+                  # Treat 0.x minor bumps as breaking (Cargo/SemVer convention).
+                  return bool(ver) and not ver.startswith("0.")
+              return False
+
+
+          def load_candidate_prs():
+              if EVENT_NAME == "workflow_dispatch":
+                  if not INPUT_PR_NUMBER.isdigit():
+                      raise RuntimeError(f"invalid pr_number: {INPUT_PR_NUMBER!r}")
+                  pr = gh_json(["api", f"repos/{REPO}/pulls/{INPUT_PR_NUMBER}"])
+                  return [pr]
+              prs = gh_json(["api", f"repos/{REPO}/commits/{HEAD_SHA}/pulls"])
+              return [
+                  pr
+                  for pr in prs
+                  if pr.get("state") == "open"
+                  and pr.get("base", {}).get("ref") == "main"
+                  and pr.get("head", {}).get("sha") == HEAD_SHA
+              ]
+
+
+          def evaluate_pr(pr):
+              number = pr["number"]
+              base_ref = pr.get("base", {}).get("ref", "")
+              head_repo = (pr.get("head", {}).get("repo") or {}).get("full_name", "")
+              head_sha = pr.get("head", {}).get("sha", "")
+              author_login = (pr.get("user") or {}).get("login", "")
+              author_type = (pr.get("user") or {}).get("type", "")
+              author_assoc = pr.get("author_association", "")
+
+              if pr.get("state") != "open":
+                  return False, f"pull request state is '{pr.get('state')}'"
+              if base_ref != "main":
+                  return False, f"target branch '{base_ref}' is not main"
+              if pr.get("draft"):
+                  return False, "pull request is a draft"
+              if head_repo != REPO:
+                  return False, f"head branch is from an external repository ('{head_repo}')"
+
+              if author_login == "dependabot[bot]":
+                  author_reason = "dependabot[bot]"
+              elif author_login == "github-actions[bot]":
+                  author_reason = "allowlisted bot (github-actions[bot])"
+              elif author_type == "User" and author_assoc in (
+                  "OWNER",
+                  "MEMBER",
+                  "COLLABORATOR",
+              ):
+                  author_reason = f"verified collaborator ({author_login}, {author_assoc})"
+              else:
+                  return (
+                      False,
+                      f"author '{author_login}' ({author_type} / {author_assoc}) is not in the auto-merge allowlist",
+                  )
+
+              # Fetch full PR object (commit list endpoint from /commits/{sha}/pulls
+              # omits `commits` count).
+              full_pr = gh_json(["api", f"repos/{REPO}/pulls/{number}"])
+              commit_count = full_pr.get("commits", 0)
+              if not isinstance(commit_count, int) or commit_count < 1 or commit_count > 250:
+                  return False, f"commit count ({commit_count}) cannot be fully signature-verified"
+
+              pages = gh_json(
+                  ["api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{number}/commits"]
+              )
+              commits = [c for page in pages for c in page]
+              if len(commits) != commit_count:
+                  return (
+                      False,
+                      f"commit count changed during verification ({len(commits)} vs {commit_count})",
+                  )
+              if commits[-1].get("sha") != head_sha:
+                  return (
+                      False,
+                      f"head commit changed during verification ({commits[-1].get('sha')} vs {head_sha})",
+                  )
+
+              unverified = [
+                  c["sha"][:7]
+                  for c in commits
+                  if not (c.get("commit", {}).get("verification") or {}).get("verified")
+              ]
+              if unverified:
+                  return (
+                      False,
+                      f"{len(unverified)} of {len(commits)} commit(s) lack a GitHub-verified signature ({', '.join(unverified)})",
+                  )
+
+              if author_login in ("dependabot[bot]", "github-actions[bot]"):
+                  foreign_authors = [
+                      (c.get("author") or {}).get("login") or "unknown"
+                      for c in commits
+                      if (c.get("author") or {}).get("login") != author_login
+                  ]
+                  if foreign_authors:
+                      return (
+                          False,
+                          f"bot PR contains commit(s) by other authors: {', '.join(sorted(set(foreign_authors)))}",
+                      )
+
+              if author_login == "dependabot[bot]":
+                  update_summary = []
+                  for c in commits:
+                      entries = parse_dependabot_entries(c.get("commit", {}).get("message", ""))
+                      if not entries:
+                          return False, "missing Dependabot updated-dependencies metadata"
+                      for entry in entries:
+                          if not dependabot_entry_is_non_breaking(entry):
+                              return (
+                                  False,
+                                  f"Dependabot update {entry['name']} -> {entry['version'] or '?'} "
+                                  f"({entry['update_type'] or 'untyped'}) requires manual review",
+                              )
+                          update_summary.append(f"{entry['name']}@{entry['version']}")
+                  author_reason = f"dependabot[bot] non-breaking ({', '.join(update_summary[:5])})"
+
+              return True, author_reason
+
+
+          candidates = load_candidate_prs()
+          if not candidates:
+              print(f"No open PR targeting main matched head SHA '{HEAD_SHA}'.")
+              sys.exit(0)
+
+          for pr in candidates:
+              number = pr["number"]
+              head_sha = pr["head"]["sha"]
+              auto_merge_enabled = pr.get("auto_merge") is not None
+              eligible, reason = evaluate_pr(pr)
+              print(f"PR #{number}: eligible={eligible} ({reason})")
+
+              if not WRITE_TOKEN:
+                  print(
+                      f"::notice::AUTO_MERGE_TOKEN secret is not configured; skipping auto-merge "
+                      f"(PR #{number}, eligible={eligible}: {reason})."
+                  )
+                  continue
+
+              if eligible:
+                  res = run_gh(
+                      [
+                          "pr",
+                          "merge",
+                          str(number),
+                          "--repo",
+                          REPO,
+                          "--auto",
+                          "--squash",
+                          "--match-head-commit",
+                          head_sha,
+                      ],
+                      WRITE_TOKEN,
+                      check=False,
+                  )
+                  combined = (res.stdout + "\n" + res.stderr).strip()
+                  if res.returncode == 0:
+                      print(f"Enabled squash auto-merge for PR #{number} ({reason}).")
+                  elif "clean status" in combined.lower():
+                      state = gh_json(
+                          [
+                              "pr",
+                              "view",
+                              str(number),
+                              "--repo",
+                              REPO,
+                              "--json",
+                              "mergeStateStatus",
+                          ],
+                          WRITE_TOKEN,
+                      ).get("mergeStateStatus", "")
+                      if state == "CLEAN":
+                          run_gh(
+                              [
+                                  "pr",
+                                  "merge",
+                                  str(number),
+                                  "--repo",
+                                  REPO,
+                                  "--squash",
+                                  "--match-head-commit",
+                                  head_sha,
+                              ],
+                              WRITE_TOKEN,
+                          )
+                          print(f"Squash-merged clean PR #{number} ({reason}).")
+                      else:
+                          print(
+                              f"::notice::PR #{number} mergeStateStatus is '{state}'; skipping direct merge."
+                          )
+                  elif "already enabled" in combined.lower():
+                      print(f"Auto-merge already enabled for PR #{number}.")
+                  else:
+                      print(f"::error::Failed to enable auto-merge for PR #{number}: {combined}")
+                      sys.exit(1)
+              elif auto_merge_enabled:
+                  run_gh(
+                      ["pr", "merge", str(number), "--repo", REPO, "--disable-auto"],
+                      WRITE_TOKEN,
+                  )
+                  print(f"::notice::Disabled auto-merge for PR #{number}: {reason}")
+              else:
+                  print(f"Auto-merge not enabled for PR #{number}: {reason}")
+          PY
