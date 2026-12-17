@@ -65,23 +65,35 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ]; then
             checks=false
             code=false
-          elif [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-              git fetch --no-tags origin "$base"
+          elif [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "push" ]; then
+            base=""
+            head="HEAD"
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              base="${{ github.event.pull_request.base.sha }}"
+              if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+                git fetch --no-tags origin "$base"
+              fi
+            else
+              before="${{ github.event.before }}"
+              if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+                base="$before"
+                head="${{ github.sha }}"
+              fi
             fi
-            docs_only=true
-            changed=0
-            while IFS= read -r file; do
-              [ -n "$file" ] || continue
-              changed=$((changed + 1))
-              case "$file" in
-                *.md|docs/*) ;;
-                *) docs_only=false ;;
-              esac
-            done < <(git diff --name-only "$base" HEAD)
-            if [ "$changed" -gt 0 ] && [ "$docs_only" = true ]; then
-              code=false
+            if [ -n "$base" ]; then
+              non_code_only=true
+              changed=0
+              while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                changed=$((changed + 1))
+                case "$file" in
+                  *.md|docs/*|.agents/*) ;;
+                  *) non_code_only=false ;;
+                esac
+              done < <(git diff --name-only "$base" "$head")
+              if [ "$changed" -gt 0 ] && [ "$non_code_only" = true ]; then
+                code=false
+              fi
             fi
           fi
           echo "checks=$checks" >> "$GITHUB_OUTPUT"
@@ -303,8 +315,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        # Keep `os: macos-latest` so the required check context
+        # `cross (macos-latest)` matches the main ruleset; run the portable
+        # stack on Intel macOS (unaffected by GitHub's arm64 macOS runner
+        # acquisition timeouts) and avoid acquiring macOS/Windows runners
+        # altogether when `code` is false.
+        include:
+          - os: windows-latest
+            runner: windows-latest
+          - os: macos-latest
+            runner: macos-15-intel
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.runner || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - if: needs.changes.outputs.code == 'true'
@@ -372,8 +393,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        # Keep `os: macos-latest` so the required check context
+        # `gui-native (macos-latest)` matches the main ruleset; pin to
+        # `macos-15` (Apple Silicon arm64, avoiding both `macos-latest`/
+        # `macos-26` runner acquisition timeouts and Intel virtual-GPU Metal
+        # issues) and avoid acquiring macOS/Windows runners when `code` is
+        # false.
+        include:
+          - os: windows-latest
+            runner: windows-latest
+          - os: macos-latest
+            runner: macos-15
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.runner || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - if: needs.changes.outputs.code == 'true'

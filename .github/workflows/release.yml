@@ -286,13 +286,14 @@ jobs:
   # DMG. The job mints the run's version into its own checkout exactly
   # like `appimage` does, for the same reason: the bundle must report
   # the version its tag names. Single-arch v1: the runner's own arch
-  # (Apple silicon on macos-latest), named into the artifact by the
+  # (Apple silicon on macos-15, pinned off macos-latest/macos-26 to avoid
+  # hosted arm64 runner acquisition timeouts), named into the artifact by the
   # script; universal2 waits for a proven Intel half.
   macos-dmg:
     name: TimeTrack-macos.dmg
     needs: [checks, version]
     environment: release
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     outputs:
       signing_status: ${{ steps.build.outputs.signing_status }}
