@@ -45,7 +45,7 @@
 //! | `BYHOUR`, `BYMINUTE` (`DTSTART`'s seconds are kept) | Supported |
 //! | `BYSETPOS` (within each `FREQ` period: day, week, month, or year) | Supported |
 //! | `BYSECOND`, `BYYEARDAY`, `BYWEEKNO`, unknown `BY*` parts | Refused |
-//! | `WKST=MO` | Supported; any other `WKST` is refused |
+//! | `WKST` (all seven weekday codes, case-insensitive; default `MO`; used for `WEEKLY`, ignored otherwise) | Supported; unknown codes are refused |
 //! | `EXDATE` (date-time lists; unparseable values are ignored) | Supported |
 //! | `RDATE` (date-time lists) | Supported; `VALUE=DATE`/`VALUE=PERIOD` are refused |
 //! | `EXRULE`, more than one `RRULE` | Refused |
@@ -107,16 +107,17 @@ pub fn parse_ics(text: &str, tz: &Tz) -> Result<IcsParse, NotIcs> {
 /// 10:00 across DST. The supported subset covers what calendar UIs
 /// actually emit: `FREQ` daily/weekly/monthly/yearly, `INTERVAL`,
 /// `COUNT`, `UNTIL`, `BYDAY` (with month ordinals), `BYMONTHDAY`,
-/// `BYMONTH`, `BYHOUR`, `BYMINUTE`, `BYSETPOS`, `WKST=MO` (the default
-/// week start), `EXDATE` exclusions, `RDATE` additions, and
-/// `RECURRENCE-ID` overrides of single occurrences (a cancelled
-/// override drops its occurrence; components sharing a UID expand as
-/// one series). Anything else — another `FREQ`, `BYSECOND`,
-/// `BYYEARDAY`, `BYWEEKNO`, a non-Monday `WKST`, an unknown `BY*`
-/// part, `EXRULE`, a `RANGE` override, or a malformed token — refuses
-/// the whole component into [`IcsParse::skipped`], never silently
-/// mis-expanding an ignored rule into wrong occurrences. The module
-/// documentation carries the full conformance matrix.
+/// `BYMONTH`, `BYHOUR`, `BYMINUTE`, `BYSETPOS`, `WKST` (any weekday
+/// code, defaulting to `MO`, and honoured for `WEEKLY`), `EXDATE`
+/// exclusions, `RDATE` additions, and `RECURRENCE-ID` overrides of
+/// single occurrences (a cancelled override drops its occurrence;
+/// components sharing a UID expand as one series). Anything else —
+/// another `FREQ`, `BYSECOND`, `BYYEARDAY`, `BYWEEKNO`, an unknown
+/// `WKST` code, an unknown `BY*` part, `EXRULE`, a `RANGE` override,
+/// or a malformed token — refuses the whole component into
+/// [`IcsParse::skipped`], never silently mis-expanding an ignored rule
+/// into wrong occurrences. The module documentation carries the full
+/// conformance matrix.
 pub fn parse_ics_in_window(
     text: &str,
     tz: &Tz,
@@ -591,6 +592,24 @@ struct RRule {
     byhour: Vec<u32>,
     byminute: Vec<u32>,
     bysetpos: Vec<i64>,
+    /// Week start as 0=Monday..6=Sunday, like `weekday_mon` (RFC 5545
+    /// defaults to `MO`).
+    wkst: i64,
+}
+
+/// Two-letter weekday code (`MO`..`SU`, case-insensitive) as
+/// 0=Monday..6=Sunday.
+fn weekday_code(value: &str) -> Option<i64> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "MO" => Some(0),
+        "TU" => Some(1),
+        "WE" => Some(2),
+        "TH" => Some(3),
+        "FR" => Some(4),
+        "SA" => Some(5),
+        "SU" => Some(6),
+        _ => None,
+    }
 }
 
 /// A comma-separated list of small unsigned numbers in `lo..=hi`,
@@ -622,6 +641,7 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
         byhour: Vec::new(),
         byminute: Vec::new(),
         bysetpos: Vec::new(),
+        wkst: 0,
     };
     let mut have_freq = false;
     for part in value.split(';') {
@@ -675,16 +695,7 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
                         return None;
                     }
                     let (ord, wd) = token.split_at(token.len() - 2);
-                    let weekday = match wd.to_ascii_uppercase().as_str() {
-                        "MO" => 0,
-                        "TU" => 1,
-                        "WE" => 2,
-                        "TH" => 3,
-                        "FR" => 4,
-                        "SA" => 5,
-                        "SU" => 6,
-                        _ => return None,
-                    };
+                    let weekday = weekday_code(wd)?;
                     let ordinal = if ord.is_empty() {
                         None
                     } else {
@@ -729,16 +740,13 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
                 }
                 rule.bysetpos = positions;
             }
+            "WKST" => {
+                rule.wkst = weekday_code(val)?;
+            }
             // Supported explicitly as "refused": the subset has no
             // expansion for these, so their presence vetoes the rule.
             "BYSECOND" | "BYYEARDAY" | "BYWEEKNO" => {
                 return None;
-            }
-            "WKST" => {
-                // Weekly arithmetic assumes Monday week starts.
-                if !val.trim().eq_ignore_ascii_case("MO") {
-                    return None;
-                }
             }
             other => {
                 // Unknown BY* parts may silently change the set the
@@ -1064,24 +1072,25 @@ fn expand_recurrence(rule_text: &str, started: i64, zone: &Tz, until_ms: i64) ->
         }
         Freq::Weekly => {
             let base_wd = weekday_mon(base_day);
-            let weekdays: Vec<i64> = if rule.byday.is_empty() {
+            let mut weekdays: Vec<i64> = if rule.byday.is_empty() {
                 vec![base_wd]
             } else {
-                let mut v: Vec<i64> = rule.byday.iter().map(|(_, wd)| *wd).collect();
-                v.sort_unstable();
-                v.dedup();
-                v
+                rule.byday.iter().map(|(_, wd)| *wd).collect()
             };
-            let week0 = base_day - base_wd;
+            // Order and dedup weekdays by their day offset within a
+            // WKST-starting week so each period's days ascend.
+            weekdays.sort_unstable_by_key(|wd| (wd - rule.wkst).rem_euclid(7));
+            weekdays.dedup();
+            let week0 = base_day - (base_wd - rule.wkst).rem_euclid(7);
             let mut week = 0i64;
             loop {
-                let monday = week0 + week * 7 * rule.interval;
-                if exp.beyond(monday) {
+                let period_start = week0 + week * 7 * rule.interval;
+                if exp.beyond(period_start) {
                     break;
                 }
                 let days: Vec<i64> = weekdays
                     .iter()
-                    .map(|wd| monday + wd)
+                    .map(|wd| period_start + (wd - rule.wkst).rem_euclid(7))
                     .filter(|day| day_matches_month_limits(&rule, *day))
                     .collect();
                 if !exp.period(&days) {
@@ -1412,7 +1421,8 @@ mod tests {
             "FREQ=YEARLY;COUNT=2;BYYEARDAY=32",
             "FREQ=YEARLY;COUNT=2;BYWEEKNO=3",
             "FREQ=YEARLY;BYDAY=20MO;COUNT=2",
-            "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=SU",
+            "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=XX",
+            "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=",
             "FREQ=DAILY;COUNT=2;BYEASTER=1",
             "FREQ=WEEKLY;BYDAY=XX;COUNT=2",
             "FREQ=MONTHLY;BYDAY=0MO;COUNT=2",
@@ -1613,6 +1623,425 @@ mod tests {
             starts_of(&out, "first-of-week"),
             vec![ANCHOR, ANCHOR + 7 * DAY]
         );
+    }
+
+    /// One calendar holding several weekly/other-RRULE events so a
+    /// test can compare expansions side by side.
+    fn calendar_of_rrules(events: &[(&str, &str, &str)]) -> String {
+        let mut text = String::from("BEGIN:VCALENDAR\n");
+        for (uid, dtstart_prop, rrule) in events {
+            text.push_str(&format!(
+                "BEGIN:VEVENT\nUID:{uid}\nSUMMARY:W\n{dtstart_prop}\nDURATION:PT1H\nRRULE:{rrule}\nEND:VEVENT\n"
+            ));
+        }
+        text.push_str("END:VCALENDAR\n");
+        text
+    }
+
+    #[test]
+    fn weekly_wkst_su_interval_one_matches_default_and_mo() {
+        // Wed 2026-01-07 10:00Z; INTERVAL=1 weekly sets do not depend
+        // on where the week starts (RFC 5545 §3.3.10).
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "byday-default",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=9",
+            ),
+            (
+                "byday-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=9;WKST=MO",
+            ),
+            (
+                "byday-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=9;WKST=SU",
+            ),
+            (
+                "plain-default",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;COUNT=4",
+            ),
+            (
+                "plain-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;COUNT=4;WKST=MO",
+            ),
+            (
+                "plain-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;COUNT=4;WKST=SU",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Jan 7, 9, 12, 14, 16, 19, 21, 23, 26.
+        let byday_expected: Vec<i64> = [0, 2, 5, 7, 9, 12, 14, 16, 19]
+            .iter()
+            .map(|d| jan7 + d * DAY)
+            .collect();
+        for uid in ["byday-default", "byday-mo", "byday-su"] {
+            assert_eq!(starts_of(&out, uid), byday_expected, "{uid}");
+        }
+        // Default BYDAY is DTSTART's weekday (Wednesday): Jan 7, 14, 21, 28.
+        let plain_expected = vec![jan7, jan7 + 7 * DAY, jan7 + 14 * DAY, jan7 + 21 * DAY];
+        for uid in ["plain-default", "plain-mo", "plain-su"] {
+            assert_eq!(starts_of(&out, uid), plain_expected, "{uid}");
+        }
+    }
+
+    #[test]
+    fn wkst_codes_parse_and_expand_case_insensitively() {
+        let zone = Tz::utc();
+        assert_eq!(parse_rrule("FREQ=WEEKLY", &zone).unwrap().wkst, 0);
+        for (code, want) in [
+            ("su", 6),
+            ("mo", 0),
+            ("Tu", 1),
+            ("wE", 2),
+            ("th", 3),
+            ("Fr", 4),
+            ("sA", 5),
+            ("SU", 6),
+            ("MO", 0),
+            ("TU", 1),
+            ("WE", 2),
+            ("TH", 3),
+            ("FR", 4),
+            ("SA", 5),
+        ] {
+            let rule = parse_rrule(&format!("FREQ=WEEKLY;WKST={code}"), &zone)
+                .unwrap_or_else(|| panic!("WKST={code} should parse"));
+            assert_eq!(rule.wkst, want, "WKST={code}");
+        }
+
+        // All seven codes in mixed case expand identically to their
+        // uppercase spelling, and MO expands like an absent WKST.
+        let jan7 = ANCHOR + 2 * DAY;
+        let codes = [
+            ("mo", "MO", vec![2, 4, 12, 16, 18, 26]),
+            ("Tu", "TU", vec![2, 4, 5, 16, 18, 19]),
+            ("wE", "WE", vec![2, 4, 5, 16, 18, 19]),
+            ("th", "TH", vec![9, 11, 12, 23, 25, 26]),
+            ("Fr", "FR", vec![9, 11, 12, 23, 25, 26]),
+            ("sA", "SA", vec![2, 11, 12, 16, 25, 26]),
+            ("su", "SU", vec![2, 11, 12, 16, 25, 26]),
+        ];
+        let mut events = vec![(
+            "default".to_string(),
+            "DTSTART:20260107T100000Z".to_string(),
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO,FR;COUNT=6".to_string(),
+        )];
+        for (mixed, upper, _) in &codes {
+            for spelling in [*mixed, *upper] {
+                events.push((
+                    format!("wkst-{spelling}"),
+                    "DTSTART:20260107T100000Z".to_string(),
+                    format!("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO,FR;COUNT=6;WKST={spelling}"),
+                ));
+            }
+        }
+        let refs: Vec<_> = events
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let out = parse_ics(&calendar_of_rrules(&refs), &zone).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        assert_eq!(starts_of(&out, "wkst-mo"), starts_of(&out, "default"));
+        for (mixed, upper, offsets) in &codes {
+            let expected: Vec<i64> = offsets.iter().map(|d| jan7 + d * DAY).collect();
+            assert_eq!(
+                starts_of(&out, &format!("wkst-{mixed}")),
+                expected,
+                "{mixed}"
+            );
+            assert_eq!(
+                starts_of(&out, &format!("wkst-{upper}")),
+                expected,
+                "{upper}"
+            );
+        }
+    }
+
+    #[test]
+    fn wkst_is_accepted_and_ignored_outside_weekly() {
+        // RFC 5545 limits WKST to WEEKLY (and YEARLY+BYWEEKNO, which is
+        // refused): other frequencies accept it and ignore it.
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "d-none",
+                "DTSTART:20260107T100000Z",
+                "FREQ=DAILY;INTERVAL=2;COUNT=5",
+            ),
+            (
+                "d-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=DAILY;INTERVAL=2;COUNT=5;WKST=SU",
+            ),
+            (
+                "d-tu",
+                "DTSTART:20260107T100000Z",
+                "FREQ=DAILY;INTERVAL=2;COUNT=5;WKST=tu",
+            ),
+            ("m-none", "DTSTART:20260107T100000Z", "FREQ=MONTHLY;COUNT=3"),
+            (
+                "m-sa",
+                "DTSTART:20260107T100000Z",
+                "FREQ=MONTHLY;COUNT=3;WKST=SA",
+            ),
+            ("y-none", "DTSTART:20260107T100000Z", "FREQ=YEARLY;COUNT=2"),
+            (
+                "y-we",
+                "DTSTART:20260107T100000Z",
+                "FREQ=YEARLY;COUNT=2;WKST=WE",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        let daily: Vec<i64> = [0, 2, 4, 6, 8].iter().map(|d| jan7 + d * DAY).collect();
+        assert_eq!(starts_of(&out, "d-none"), daily);
+        assert_eq!(starts_of(&out, "d-su"), daily);
+        assert_eq!(starts_of(&out, "d-tu"), daily);
+        let monthly = vec![jan7, jan7 + 31 * DAY, jan7 + 59 * DAY];
+        assert_eq!(starts_of(&out, "m-none"), monthly);
+        assert_eq!(starts_of(&out, "m-sa"), monthly);
+        let yearly = vec![jan7, jan7 + 365 * DAY];
+        assert_eq!(starts_of(&out, "y-none"), yearly);
+        assert_eq!(starts_of(&out, "y-we"), yearly);
+    }
+
+    #[test]
+    fn weekly_wkst_changes_multiweek_grouping() {
+        // DTSTART Wed 2026-01-07, INTERVAL=2, BYDAY=SU,MO:
+        // - WKST=MO weeks open Mon Jan 5, Mon Jan 19, ...; week 0's
+        //   Sunday Jan 11 is after DTSTART and counts.
+        // - WKST=SU weeks open Sun Jan 4, Sun Jan 18, ...; week 0's
+        //   Sunday Jan 4 precedes DTSTART and drops out, so the first
+        //   Sunday lands in week 1 (Jan 18).
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "mo-su-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;COUNT=6;WKST=MO",
+            ),
+            (
+                "su-su-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;COUNT=6;WKST=SU",
+            ),
+            (
+                "mo-only-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;COUNT=5;WKST=MO",
+            ),
+            (
+                "su-only-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;COUNT=5;WKST=SU",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Jan 11, Jan 19, Jan 25, Feb 2, Feb 8, Feb 16.
+        assert_eq!(
+            starts_of(&out, "mo-su-mo"),
+            [4, 12, 18, 26, 32, 40]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Jan 18, Jan 19, Feb 1, Feb 2, Feb 15, Feb 16.
+        assert_eq!(
+            starts_of(&out, "su-su-mo"),
+            [11, 12, 25, 26, 39, 40]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Jan 11, Jan 25, Feb 8, Feb 22, Mar 8 vs Jan 18, Feb 1, Feb 15, Mar 1, Mar 15.
+        assert_eq!(
+            starts_of(&out, "mo-only-su"),
+            [4, 18, 32, 46, 60]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            starts_of(&out, "su-only-su"),
+            [11, 25, 39, 53, 67]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+
+        // RFC 5545 §3.3.10's own worked example: Tue 1997-08-05 09:00
+        // New York, INTERVAL=2, BYDAY=TU,SU, COUNT=4.
+        let rfc = calendar_of_rrules(&[
+            (
+                "rfc-mo",
+                "DTSTART;TZID=America/New_York:19970805T090000",
+                "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO",
+            ),
+            (
+                "rfc-su",
+                "DTSTART;TZID=America/New_York:19970805T090000",
+                "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU",
+            ),
+        ]);
+        let out = parse_ics(&rfc, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // 1997-08-05 09:00 EDT = 13:00Z; all four dates stay in EDT.
+        let t0 = 870_786_000_000;
+        assert_eq!(
+            starts_of(&out, "rfc-mo"),
+            vec![t0, t0 + 5 * DAY, t0 + 14 * DAY, t0 + 19 * DAY],
+            "RFC 5545 example with WKST=MO: Aug 5, 10, 19, 24"
+        );
+        assert_eq!(
+            starts_of(&out, "rfc-su"),
+            vec![t0, t0 + 12 * DAY, t0 + 14 * DAY, t0 + 26 * DAY],
+            "RFC 5545 example with WKST=SU: Aug 5, 17, 19, 31"
+        );
+    }
+
+    #[test]
+    fn weekly_wkst_changes_bysetpos_week_order() {
+        // DTSTART Sun 2026-01-04 with BYDAY=SU,MO,FR: SU/FR order around
+        // MO flips with WKST. (In BYDAY=FR,SA,MO both week orders put MO
+        // first and SA last, so that set cannot distinguish WKSTs.)
+        let jan4 = ANCHOR - DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "su-first",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=SU;BYDAY=SU,MO,FR;BYSETPOS=1;COUNT=4",
+            ),
+            (
+                "mo-first",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=MO;BYDAY=SU,MO,FR;BYSETPOS=1;COUNT=4",
+            ),
+            (
+                "su-last",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=SU;BYDAY=SU,MO,FR;BYSETPOS=-1;COUNT=4",
+            ),
+            (
+                "mo-last",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=MO;BYDAY=SU,MO,FR;BYSETPOS=-1;COUNT=4",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Sunday-start week order SU,MO,FR: first is SU (Jan 4, 11, 18, 25).
+        assert_eq!(
+            starts_of(&out, "su-first"),
+            [0, 7, 14, 21]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Monday-start week order MO,FR,SU: first is MO (Jan 4 in week 0
+        // after Dec 29 is dropped, then Jan 5, 12, 19).
+        assert_eq!(
+            starts_of(&out, "mo-first"),
+            [0, 1, 8, 15]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Last of SU,MO,FR is FR (Jan 9, 16, 23, 30); last of MO,FR,SU is SU.
+        assert_eq!(
+            starts_of(&out, "su-last"),
+            [5, 12, 19, 26]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            starts_of(&out, "mo-last"),
+            [0, 7, 14, 21]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wkst_invalid_codes_refuse_and_count_as_skipped() {
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "good",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;WKST=SU;COUNT=2",
+            ),
+            (
+                "bad-xx",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=XX",
+            ),
+            (
+                "bad-empty",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=",
+            ),
+            (
+                "bad-long",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=MOO",
+            ),
+            (
+                "bad-ordinal",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=1MO",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 4, "{out:?}");
+        assert!(out.items.iter().all(|i| i.uid == "good"), "{out:?}");
+        assert_eq!(starts_of(&out, "good"), vec![jan7, jan7 + 7 * DAY]);
+    }
+
+    #[test]
+    fn weekly_wkst_su_wall_clock_survives_dst() {
+        // Rome springs forward on Sunday 2026-03-29: a weekly WKST=SU
+        // BYDAY=SU 10:00 event lands on that Sunday and keeps 10:00 local.
+        let rome = Tz::parse("Europe/Rome").unwrap();
+        let text = calendar_of_rrules(&[(
+            "dst-su",
+            "DTSTART;TZID=Europe/Rome:20260322T100000",
+            "FREQ=WEEKLY;WKST=SU;BYDAY=SU;COUNT=4",
+        )]);
+        let out = parse_ics(&text, &rome).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Expected 10:00 local Rome instants in UTC ms (CET = UTC+1
+        // until Mar 29, CEST = UTC+2 from Mar 29).
+        let expected_utc_ms = [
+            1_774_170_000_000,
+            1_774_771_200_000,
+            1_775_376_000_000,
+            1_775_980_800_000,
+        ];
+        let expected_days = [(2026, 3, 22), (2026, 3, 29), (2026, 4, 5), (2026, 4, 12)];
+        assert_eq!(out.items.len(), expected_days.len(), "{out:?}");
+        let starts = starts_of(&out, "dst-su");
+        assert_eq!(starts, expected_utc_ms, "{out:?}");
+        for (i, (want_date, instant)) in expected_days.iter().zip(&starts).enumerate() {
+            let day = rome.day_of(*instant);
+            assert_eq!(&crate::ymd_of(day), want_date);
+            assert_eq!(weekday_mon(day), 6, "expected a Sunday");
+            assert_eq!(*instant, wall_instant(&rome, day, 10 * HOUR));
+            if i > 0 {
+                let expected_step = if i == 1 { 7 * DAY - HOUR } else { 7 * DAY };
+                assert_eq!(starts[i] - starts[i - 1], expected_step);
+            }
+        }
     }
 
     #[test]
