@@ -57,6 +57,12 @@ fn main() {
                     // rounded content below actually cuts the corners out.
                     // Without it the corners would paint black.
                     window_background: WindowBackgroundAppearance::Transparent,
+                    // Resizing happens through the app's own edge strips
+                    // (`app::chrome::resize_handles`): client decorations give
+                    // the compositor no frame to grab. The minimum keeps the
+                    // titlebar and footer from collapsing into each other.
+                    is_resizable: true,
+                    window_min_size: Some(size(px(640.), px(400.))),
                     ..Default::default()
                 },
                 |window, cx| {
