@@ -22,3 +22,6 @@ thiserror = { workspace = true }
 chrono = "0.4"
 chrono-tz = "0.10"
 iana-time-zone = "0.1"
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -2180,3 +2180,7 @@ END:VCALENDAR
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "sync/tests/property.rs"]
+mod property_tests;

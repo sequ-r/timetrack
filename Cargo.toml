@@ -63,6 +63,8 @@ anyhow = "1"
 # service-owned boundary crates (service, store) mint them; the core
 # stays randomness-free behind its `Ids` trait.
 uuid = { version = "1", features = ["v4"] }
+# Property-based testing in dev-dependencies only (never in core's normal deps).
+proptest = "1"
 
 # Upstream gpui, now published from its own zed-industries/gpui repository.
 # 0.3.0 splits the platform backends out again: `gpui` itself is the

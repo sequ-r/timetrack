@@ -119,6 +119,10 @@ pub fn format_compact(ms: i64) -> String {
 }
 
 #[cfg(test)]
+#[path = "tests/property.rs"]
+mod property_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
