@@ -401,15 +401,20 @@ jobs:
       matrix:
         # Keep `os: macos-latest` so the required check context
         # `gui-native (macos-latest)` matches the main ruleset; pin to
-        # `macos-15` (Apple Silicon arm64, avoiding both `macos-latest`/
-        # `macos-26` runner acquisition timeouts and Intel virtual-GPU Metal
-        # issues) and avoid acquiring macOS/Windows runners when `code` is
-        # false.
+        # `macos-15-intel` (experiment): the arm64 pool (`macos-15`) leaves
+        # this job queued 25-50 minutes and then cancelled unacquired
+        # (actions/runner-images#15291), while Intel runners acquire
+        # promptly -- `cross (macos-latest)` has run on `macos-15-intel`
+        # since #204. The #204 note about Intel virtual-GPU Metal issues
+        # was never demonstrated by a failed run; these are real Mac
+        # minis and Metal works on Intel GPUs. If the launch smoke fails
+        # here, its log shows the cause and this pin reverts to arm64.
+        # Avoid acquiring macOS/Windows runners when `code` is false.
         include:
           - os: windows-latest
             runner: windows-latest
           - os: macos-latest
-            runner: macos-15
+            runner: macos-15-intel
     runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.runner || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
