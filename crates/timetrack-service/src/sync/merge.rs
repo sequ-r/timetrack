@@ -355,11 +355,49 @@ struct FamilyResolution<T> {
     conflicts: Vec<SyncConflictRow>,
 }
 
+/// Case B: journal incoming peer live records beaten by a winning tombstone.
+fn push_tomb_peer_conflicts<T: SyncRecord>(
+    ctx: &FamilyContext<'_>,
+    cands: &[LiveCandidate<T>],
+    t: &Tombstone,
+    conflicts: &mut Vec<SyncConflictRow>,
+) {
+    for cand in cands {
+        let Some((ref env_dev, env_mt)) = cand.from_peer else {
+            continue;
+        };
+        if cand.device_id == t.device_id {
+            continue;
+        }
+        let seen_from_author = ctx
+            .prev_peers
+            .iter()
+            .find(|p| p.device_id == cand.device_id)
+            .map(|p| p.last_published_at)
+            .unwrap_or_else(|| peer_prev_seen(ctx.prev_peers, env_dev));
+        if cand.updated_at > seen_from_author
+            && (env_mt < t.deleted_at || cand.updated_at == t.deleted_at)
+            && let Some(row) = make_conflict_row(
+                ctx.kind,
+                &t.id,
+                ctx.now_ms,
+                cand.updated_at,
+                &cand.device_id,
+                t.deleted_at,
+                &t.device_id,
+                &cand.value.conflict_payload(),
+            )
+        {
+            conflicts.push(row);
+        }
+    }
+}
+
 fn resolve_family<T: SyncRecord>(
     ctx: &FamilyContext<'_>,
     local_map: &HashMap<String, T>,
-    all_candidates: BTreeMap<String, Vec<LiveCandidate<T>>>,
-    all_tombstones: BTreeMap<String, Vec<TombCandidate>>,
+    all_candidates: &BTreeMap<String, Vec<LiveCandidate<T>>>,
+    all_tombstones: &BTreeMap<String, Vec<TombCandidate>>,
     local_tombstones: &HashMap<String, Tombstone>,
     skew: &mut SkewAudit,
 ) -> FamilyResolution<T> {
@@ -418,35 +456,7 @@ fn resolve_family<T: SyncRecord>(
                     conflicts.push(row);
                 }
             }
-            // Case B: incoming peer live record beaten by a winning tombstone.
-            for cand in cands {
-                let Some((ref env_dev, env_mt)) = cand.from_peer else {
-                    continue;
-                };
-                if cand.device_id == t.device_id {
-                    continue;
-                }
-                let seen_from_author = prev_peers
-                    .iter()
-                    .find(|p| p.device_id == cand.device_id)
-                    .map(|p| p.last_published_at)
-                    .unwrap_or_else(|| peer_prev_seen(prev_peers, env_dev));
-                if cand.updated_at > seen_from_author
-                    && (env_mt < t.deleted_at || cand.updated_at == t.deleted_at)
-                    && let Some(row) = make_conflict_row(
-                        kind,
-                        &id,
-                        now_ms,
-                        cand.updated_at,
-                        &cand.device_id,
-                        t.deleted_at,
-                        &t.device_id,
-                        &cand.value.conflict_payload(),
-                    )
-                {
-                    conflicts.push(row);
-                }
-            }
+            push_tomb_peer_conflicts(ctx, cands, t, &mut conflicts);
             skew_losers_tomb(ctx, &id, t, cands, skew, &mut conflicts);
         } else if let Some(li) = best_live_idx {
             let winner = &cands[li];
@@ -874,8 +884,8 @@ pub fn merge_snapshots(
             now_ms,
         },
         &local_projects,
-        proj_cands,
-        proj_tombs,
+        &proj_cands,
+        &proj_tombs,
         &local_proj_tombs,
         &mut skew_audit,
     );
@@ -892,26 +902,27 @@ pub fn merge_snapshots(
             now_ms,
         },
         &local_entries,
-        entry_cands,
-        entry_tombs,
+        &entry_cands,
+        &entry_tombs,
         &local_entry_tombs,
         &mut skew_audit,
     );
+    let src_ctx = FamilyContext {
+        kind: "source",
+        prev_peers,
+        now_ms,
+    };
     let FamilyResolution {
         winners: mut source_winners,
         deletes: mut source_del,
         upsert_tombs: mut source_utomb,
-        delete_tombs: source_dtomb,
+        delete_tombs: mut source_dtomb,
         conflicts: mut source_conf,
     } = resolve_family(
-        &FamilyContext {
-            kind: "source",
-            prev_peers,
-            now_ms,
-        },
+        &src_ctx,
         &local_sources,
-        source_cands,
-        source_tombs,
+        &source_cands,
+        &source_tombs,
         &local_source_tombs,
         &mut skew_audit,
     );
@@ -938,12 +949,22 @@ pub fn merge_snapshots(
         let winner = group.remove(0);
         for loser in group {
             source_winners.remove(&loser.source.id);
-            source_utomb.push(Tombstone {
+            let t = Tombstone {
                 id: loser.source.id.clone(),
                 kind: "source".to_string(),
                 deleted_at: winner.updated_at,
                 device_id: winner.device_id.clone(),
-            });
+            };
+            source_utomb.push(t.clone());
+            // Never put the same (id, kind) in upsert_tombstones and delete_tombstones:
+            // apply_sync_merge runs tombstone deletes after upserts and would erase t.
+            source_dtomb.retain(|(did, _)| did != &t.id);
+            let cands = source_cands.get(&t.id).map_or(&[][..], Vec::as_slice);
+            // Journal peer versions beaten by t on this pass, so re-merging the same
+            // peer envelopes next tick does not discover new losing conflicts later.
+            push_tomb_peer_conflicts(&src_ctx, cands, &t, &mut source_conf);
+            let skew = &mut skew_audit;
+            skew_losers_tomb(&src_ctx, &t.id, &t, cands, skew, &mut source_conf);
             if local_sources.contains_key(&loser.source.id) {
                 source_del.push(loser.source.id.clone());
                 if loser.device_id != winner.device_id

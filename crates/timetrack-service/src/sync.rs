@@ -24,6 +24,10 @@ mod merge_skew;
 mod merge_skew_tests;
 
 #[cfg(test)]
+#[path = "sync/tests/locator_collision.rs"]
+mod locator_collision_tests;
+
+#[cfg(test)]
 mod tests {
     use super::crypto::{EnvelopeError, open_envelope, open_envelope_batch, seal_envelope};
     use super::envelope::{
