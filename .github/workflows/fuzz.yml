@@ -1,0 +1,84 @@
+name: fuzz
+
+# Time-boxed cargo-fuzz runs against untrusted-input parsers and the wire frame
+# decoder (#218). Scheduled weekly and manual-dispatch only: never on push or
+# pull_request, and never a required branch-protection check. Findings are
+# non-blocking for PRs and releases and surface as failed workflow runs with
+# uploaded crash artifacts.
+
+on:
+  schedule:
+    # Weekly Monday 05:00 UTC: one hour before ci.yml's Monday 06:00 audit cron.
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        required: false
+        type: string
+        default: "300"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ics_parse, csv_import, proto_frame]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # cargo-fuzz and its sanitizers need nightly; do not use the composite
+      # setup action here because it pins stable 1.100.1. Pin a dated nightly
+      # via rustup directly so the toolchain is reproducible. The +toolchain
+      # selector below sets RUSTUP_TOOLCHAIN for cargo-fuzz's child cargo runs.
+      - name: Install pinned nightly Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2026-12-22 --profile minimal --component llvm-tools,rust-src
+          rustup run nightly-2026-12-22 rustc --version
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+
+      - name: Run fuzz target
+        shell: bash
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds || '300' }}
+        run: |
+          set -euo pipefail
+          # Digits-only positive value; anything else falls back to 300.
+          case "$FUZZ_SECONDS" in
+            *[!0-9]*|""|0) FUZZ_SECONDS=300 ;;
+          esac
+          if [ "${#FUZZ_SECONDS}" -gt 4 ]; then
+            FUZZ_SECONDS=300
+          fi
+          target="${{ matrix.target }}"
+          # Copy tracked seeds into cargo-fuzz's default (gitignored) corpus dir
+          # so libFuzzer's corpus additions never touch tracked files.
+          mkdir -p "fuzz/corpus/$target"
+          cp "fuzz/seeds/$target"/* "fuzz/corpus/$target/"
+          cargo +nightly-2026-12-22 fuzz run "$target" -- \
+            -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
