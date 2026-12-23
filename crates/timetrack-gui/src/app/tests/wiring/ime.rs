@@ -420,3 +420,72 @@ fn ime_default_paste_delegates_to_replace_text_in_range(cx: &mut TestAppContext)
         v.paste(gpui::ClipboardItem::new_string("ignored".into()), w, cx)
     });
 }
+
+#[gpui::test]
+fn export_caret_rect_aligns_with_painted_date_text(cx: &mut TestAppContext) {
+    let mut rig = Rig::open(cx, seeded_snapshot());
+    rig.update(|v, _| v.tab = Tab::Export);
+    rig.draw();
+    let fallback = Bounds::new(point(px(1.), px(2.)), gpui::size(px(10.), px(10.)));
+
+    for c in [0usize, 1, 4, 5, 8] {
+        rig.update(|v, _| {
+            v.export.picker.set_scope(
+                timetrack_core::ExportScope::Week,
+                &timetrack_core::Tz::utc(),
+            );
+            v.export.picker.start_editing();
+            v.export.picker.anchor_text = "2026-11-15".into();
+            v.export.picker.caret = Caret::at_end(&v.export.picker.anchor_text);
+        });
+        rig.draw();
+
+        let fb = rig.field_bounds(MouseField::Anchor);
+        // "2026-11-15" is ASCII, so UTF-16 range c..c+1 is byte range c..c+1.
+        let rect = with_ime(&mut rig, |v, w, cx| {
+            v.bounds_for_range(c..c + 1, fallback, w, cx)
+        })
+        .unwrap();
+        let (expected_left, expected_right) = rig.cx.update(|window, _| {
+            let x0 = crate::app::mouse::x_for_displayed_offset(window, "2026-11-15", c).unwrap();
+            let x1 =
+                crate::app::mouse::x_for_displayed_offset(window, "2026-11-15", c + 1).unwrap();
+            (fb.left() + x0, fb.left() + x1)
+        });
+        assert!(
+            (rect.origin.x - expected_left).abs() < px(0.5),
+            "char {c}: rect left {} expected {}",
+            rect.origin.x,
+            expected_left
+        );
+        assert!(
+            (rect.right() - expected_right).abs() < px(0.5),
+            "char {c}: rect right {} expected {}",
+            rect.right(),
+            expected_right
+        );
+    }
+
+    // Range From day field: also painted bare inside its own FieldHit.
+    rig.update(|v, _| {
+        v.export.picker.select_range();
+        v.export.picker.start_range_editing(RangeEnd::From);
+        v.export.picker.range.from_text = "2026-12-24".into();
+        v.export.picker.range.from_caret = Caret::at_end(&v.export.picker.range.from_text);
+    });
+    rig.draw();
+    let from_field = MouseField::Range(RangeEnd::From);
+    assert_eq!(rig.read(|v| v.mouse_focused_field()), Some(from_field));
+    let fb = rig.field_bounds(from_field);
+    let rect = with_ime(&mut rig, |v, w, cx| {
+        v.bounds_for_range(5..6, fallback, w, cx)
+    })
+    .unwrap();
+    let (expected_left, expected_right) = rig.cx.update(|window, _| {
+        let x0 = crate::app::mouse::x_for_displayed_offset(window, "2026-12-24", 5).unwrap();
+        let x1 = crate::app::mouse::x_for_displayed_offset(window, "2026-12-24", 6).unwrap();
+        (fb.left() + x0, fb.left() + x1)
+    });
+    assert!((rect.origin.x - expected_left).abs() < px(0.5));
+    assert!((rect.right() - expected_right).abs() < px(0.5));
+}

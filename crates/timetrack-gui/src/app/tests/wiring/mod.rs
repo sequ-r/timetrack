@@ -12,7 +12,7 @@ use super::TimetrackView;
 use super::dialogs::ActiveModal;
 use super::export::ExportState;
 use super::ime::ImeState;
-use super::mouse::{MouseField, MouseState, field_prefix, x_for_displayed_offset};
+use super::mouse::{MouseField, MouseState, x_for_displayed_offset};
 use super::service::{Action, Msg};
 use super::state::{EntryFilter, ServiceCache};
 use super::tabs::Tab;
@@ -277,14 +277,13 @@ impl Rig {
         let focused = self.read(|v| v.mouse_field_focused(field));
         let mapping_caret = if focused { caret } else { Caret::at_end(&text) };
         let byte = byte.min(text.len());
+        // Fields paint the drawn string bare inside FieldHit, with no label
+        // prepended inside its recorded bounds.
         let displayed = super::textline::render_with_caret(&text, &mapping_caret);
-        let prefix = field_prefix(field);
-        let full = format!("{prefix}{displayed}");
-        let shown =
-            prefix.len() + super::textline::text_to_displayed_offset(&text, &mapping_caret, byte);
+        let shown = super::textline::text_to_displayed_offset(&text, &mapping_caret, byte);
         self.cx.update(|window, _| {
-            let x_left = x_for_displayed_offset(window, &full, shown).unwrap();
-            let dx = if shown < full.len() {
+            let x_left = x_for_displayed_offset(window, &displayed, shown).unwrap();
+            let dx = if shown < displayed.len() {
                 (x_left - px(1.)).max(px(0.))
             } else {
                 x_left + px(1.)

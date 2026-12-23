@@ -7,7 +7,7 @@ use crate::app::export::picker::RangeEnd;
 use crate::app::mouse::MouseField;
 use crate::app::tabs::Tab;
 use crate::app::textline::{self, Caret};
-use gpui::{Bounds, Modifiers, MouseButton, TestAppContext, point, px};
+use gpui::{Bounds, EntityInputHandler, Modifiers, MouseButton, TestAppContext, point, px};
 
 fn set_entry_text(rig: &mut Rig, field: DialogField, text: &str) {
     rig.update(|v, _| {
@@ -440,7 +440,122 @@ fn mouse_guards_stale_bounds_and_non_text_rows(cx: &mut TestAppContext) {
         v.mouse.field_bounds.clear();
     });
     assert!(rig.read(|v| v.mouse_hit_state(MouseField::Anchor).is_none()));
+}
 
-    assert_eq!(crate::app::mouse::field_prefix(MouseField::Anchor), "day ");
-    assert_eq!(crate::app::mouse::field_prefix(desc), "");
+/// A window point quarter of the way into painted character `k` of the
+/// bare date text, measured from `bounds.left()` (FieldHit's left edge).
+/// Sitting inside the character's left half makes nearest-boundary hit
+/// testing land on offset `k` with no midpoint tie-breaking.
+fn bare_date_char_point(
+    rig: &mut Rig,
+    bounds: Bounds<gpui::Pixels>,
+    bare_text: &str,
+    k: usize,
+) -> gpui::Point<gpui::Pixels> {
+    rig.cx.update(|window, _| {
+        let x0 = crate::app::mouse::x_for_displayed_offset(window, bare_text, k).unwrap();
+        let x1 = crate::app::mouse::x_for_displayed_offset(window, bare_text, k + 1).unwrap();
+        point(bounds.left() + x0 + (x1 - x0) * 0.25, bounds.center().y)
+    })
+}
+
+#[gpui::test]
+fn export_date_clicks_hit_painted_characters_without_prefix_shift(cx: &mut TestAppContext) {
+    let mut rig = Rig::open(cx, seeded_snapshot());
+    rig.update(|v, _| v.tab = Tab::Export);
+    rig.update(|v, _| {
+        v.export.picker.set_scope(
+            timetrack_core::ExportScope::Week,
+            &timetrack_core::Tz::utc(),
+        );
+        v.export.picker.start_editing();
+        v.export.picker.anchor_text = "2026-11-15".into();
+        v.export.picker.caret = Caret::at_end(&v.export.picker.anchor_text);
+    });
+    rig.draw();
+
+    // Anchor is active, focused and caret sits at the end (so painted text
+    // starts with the bare date, with the caret bar drawn after it).
+    let anchor = MouseField::Anchor;
+    assert_eq!(rig.read(|v| v.mouse_focused_field()), Some(anchor));
+    assert!(rig.read(|v| {
+        v.mouse_live_text(anchor)
+            .is_some_and(|(t, _)| t == "2026-11-15")
+    }));
+    let bounds = rig.field_bounds(anchor);
+    for k in [0usize, 1, 2, 3, 4, 7, 9] {
+        let p = bare_date_char_point(&mut rig, bounds, "2026-11-15", k);
+        let got = rig
+            .view
+            .update_in(&mut rig.cx, |v, w, _| v.hit_text_offset(w, anchor, p.x));
+        // Characters 1, 2, 3 previously all collapsed to offset 0, and
+        // positions 4, 7, 9 landed four characters too far left.
+        assert_eq!(got, Some(k), "anchor click inside character {k}");
+    }
+
+    // Custom range From/To fields also paint bare YYYY-MM-DD text.
+    rig.update(|v, _| {
+        v.export.picker.select_range();
+        v.export.picker.start_range_editing(RangeEnd::From);
+        v.export.picker.range.from_text = "2026-11-15".into();
+        v.export.picker.range.from_caret = Caret::at_end(&v.export.picker.range.from_text);
+        v.export.picker.range.to_text = "2026-12-24".into();
+        v.export.picker.range.to_caret = Caret::at_end(&v.export.picker.range.to_text);
+    });
+    rig.draw();
+
+    for (end, bare) in [(RangeEnd::From, "2026-11-15"), (RangeEnd::To, "2026-12-24")] {
+        let field = MouseField::Range(end);
+        assert!(rig.read(|v| v.mouse_live_text(field).is_some()));
+        let fbounds = rig.field_bounds(field);
+        for k in [0usize, 1, 2, 3, 4, 7, 9] {
+            let p = bare_date_char_point(&mut rig, fbounds, bare, k);
+            let got = rig
+                .view
+                .update_in(&mut rig.cx, |v, w, _| v.hit_text_offset(w, field, p.x));
+            assert_eq!(got, Some(k), "range {end:?} click inside character {k}");
+        }
+    }
+}
+
+#[gpui::test]
+fn export_date_click_then_type_inserts_at_clicked_character(cx: &mut TestAppContext) {
+    let mut rig = Rig::open(cx, seeded_snapshot());
+    rig.update(|v, _| v.tab = Tab::Export);
+    rig.draw();
+
+    for k in [2usize, 5] {
+        rig.update(|v, _| {
+            v.export.picker.set_scope(
+                timetrack_core::ExportScope::Week,
+                &timetrack_core::Tz::utc(),
+            );
+            v.export.picker.start_editing();
+            v.export.picker.anchor_text = "2026-11-15".into();
+            v.export.picker.caret = Caret::at_end(&v.export.picker.anchor_text);
+        });
+        rig.draw();
+        assert!(rig.read(|v| v.ime.live), "anchor field registers IME input");
+
+        let bounds = rig.field_bounds(MouseField::Anchor);
+        let p = bare_date_char_point(&mut rig, bounds, "2026-11-15", k);
+        rig.cx.simulate_click(p, Modifiers::default());
+        assert_eq!(rig.read(|v| v.export.picker.caret.pos), k);
+        assert_eq!(rig.read(|v| v.mouse.drag), None, "click release ends drag");
+        rig.draw();
+
+        rig.view.update_in(&mut rig.cx, |v, w, cx| {
+            v.replace_text_in_range(None, "9", w, cx);
+        });
+
+        let mut expected = String::from("2026-11-15");
+        expected.insert(k, '9');
+        assert_eq!(
+            rig.read(|v| v.export.picker.anchor_text.clone()),
+            expected,
+            "typing after clicking character {k}"
+        );
+        assert_eq!(rig.read(|v| v.export.picker.caret.pos), k + 1);
+        assert_eq!(rig.read(|v| v.export.picker.caret.anchor), None);
+    }
 }

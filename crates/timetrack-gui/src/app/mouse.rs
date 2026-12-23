@@ -189,20 +189,6 @@ pub(crate) fn x_for_displayed_offset(
     Some(shaped.x_for_index(at.min(line.len())))
 }
 
-/// The label drawn ahead of a field's text in its own box (#127): the
-/// export day fields read `day 2026-10-08`, and a hit index into the
-/// shaped string counts from the `d`.
-pub(crate) fn field_prefix(field: MouseField) -> &'static str {
-    match field {
-        MouseField::Anchor | MouseField::Range(_) => "day ",
-        MouseField::Entry(_)
-        | MouseField::Project
-        | MouseField::Split
-        | MouseField::Source(_)
-        | MouseField::Sync(_) => "",
-    }
-}
-
 impl TimetrackView {
     /// Remember where a field's text painted, for the next click.
     pub(crate) fn record_field_bounds(&mut self, field: MouseField, bounds: Bounds<Pixels>) {
@@ -271,9 +257,10 @@ impl TimetrackView {
     ) -> Option<usize> {
         let (text, caret, left) = self.mouse_hit_state(field)?;
         let displayed = textline::render_with_caret(&text, &caret);
-        let prefix = field_prefix(field);
-        let full = format!("{prefix}{displayed}");
-        let shown = hit_displayed_offset(window, left, click_x, &full).saturating_sub(prefix.len());
+        // Fields paint `displayed` bare from `left`, and `shown` is a byte
+        // offset into `displayed` (the unit of both `closest_index_for_x`
+        // and `displayed_to_text_offset`).
+        let shown = hit_displayed_offset(window, left, click_x, &displayed);
         Some(textline::displayed_to_text_offset(&text, &caret, shown))
     }
 
