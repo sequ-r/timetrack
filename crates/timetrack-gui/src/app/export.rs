@@ -9,9 +9,14 @@
 //! pipeline that writes a fetched CSV where the user confirms.
 
 pub mod picker;
+pub mod preview;
 pub mod save;
 
+#[cfg(test)]
+mod tests;
+
 use self::picker::ExportPicker;
+use timetrack_core::ExportPreviewItem;
 
 /// Grouped export UI state owned by `TimetrackView`.
 pub(crate) struct ExportState {
@@ -24,6 +29,18 @@ pub(crate) struct ExportState {
     /// no save yet) keeps the home-directory wording.
     pub(crate) last_dest: Option<String>,
     pub(crate) last_via_portal: bool,
+    /// Every entry of the current preview export's CSV, oldest first as in
+    /// the file (#223). Paging slices this list locally, never the service.
+    pub(crate) preview_entries: Vec<ExportPreviewItem>,
+    /// Zero-based page index into `preview_entries` (clamped before slicing).
+    pub(crate) preview_page: usize,
+    /// Monotonic id of the latest preview request sent (stale replies that
+    /// do not match it are ignored).
+    pub(crate) preview_request_id: u64,
+    /// Whether a preview fetch is currently in flight.
+    pub(crate) preview_loading: bool,
+    /// Last preview fetch/parse error, shown inside the preview card.
+    pub(crate) preview_error: Option<String>,
 }
 
 impl ExportState {
@@ -32,6 +49,11 @@ impl ExportState {
             picker: ExportPicker::new(now_ms),
             last_dest: None,
             last_via_portal: false,
+            preview_entries: Vec::new(),
+            preview_page: 0,
+            preview_request_id: 0,
+            preview_loading: false,
+            preview_error: None,
         }
     }
 }

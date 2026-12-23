@@ -33,6 +33,13 @@ pub(in crate::app) enum Msg {
         dest: String,
         via_portal: bool,
     },
+    /// The full CSV for a preview request (#223), tagged with the request id
+    /// so the view can drop replies for superseded scopes. Never touches the
+    /// footer status queue: preview refreshes are background state updates.
+    ExportPreview {
+        request_id: u64,
+        result: Result<String, String>,
+    },
     /// An action succeeded. Snapshots never clear feedback (they follow
     /// every action and would make errors unreadable), so success arrives as
     /// its own message: the view speaks the sentence it queued when the
@@ -203,6 +210,9 @@ pub(in crate::app) enum Action {
     MergeEntries { ids: Vec<String> },
     /// Export entries as CSV (REQUIREMENTS §10).
     ExportCsv(ExportCall),
+    /// Fetch the current export scope's CSV once for the Export tab preview
+    /// (#223). Page turns slice the cached result locally and send nothing.
+    PreviewExport { request_id: u64, call: ExportCall },
     /// Launch the service: spawn the sibling `timetrack-service` binary.
     StartService,
     /// Download a confirmed update asset and rename it over the running

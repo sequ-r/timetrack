@@ -474,10 +474,6 @@ newer TimeTrack is refused the same way, and says so. A pre-SQLite
 projects, so there is nothing to migrate it onto. The service says so
 plainly and refuses it; move the file aside to start fresh.
 
-**The GUI's export preview shows the first rows, not the whole file.** It
-shows up to twenty rows, oldest first, in exactly the order the file
-carries them — enough to check the scope, not enough to read the file.
-
 ## Contributing
 
 Contributor setup, verification commands, documentation rules and the

@@ -49,6 +49,7 @@ pub(super) fn pending_outcome(
         Action::Refresh
         | Action::LoadMoreEntries
         | Action::ExportCsv(_)
+        | Action::PreviewExport { .. }
         | Action::InstallUpdate { .. }
         | Action::PickSyncFolder => return None,
         Action::StartService | Action::SyncShowCode => None,

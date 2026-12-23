@@ -10,9 +10,10 @@
 
 use super::super::TimetrackView;
 use super::super::export::picker::RangeEnd;
-use super::super::export::save::{
-    export_location_text, export_preview_entries, export_preview_entries_between,
+use super::super::export::preview::{
+    clamp_preview_page, preview_page_count, preview_page_slice, preview_position_label,
 };
+use super::super::export::save::export_location_text;
 use super::super::icons::{Icon, icon};
 use super::super::mouse::{FieldHit, MouseField, field_mouse};
 use super::super::service::{Action, ExportCall, export_range_request, export_request, now_ms};
@@ -87,7 +88,7 @@ impl TimetrackView {
             .py_5()
             .child(header)
             .child(scope_card)
-            .child(self.render_export_preview(&tz, resolved_theme, palette));
+            .child(self.render_export_preview(resolved_theme, palette));
 
         div()
             .id("export-scroll")
@@ -391,88 +392,119 @@ impl TimetrackView {
         )
     }
 
-    /// Preview of the first 20 rows of the scoped export with coloured project
-    /// pills.
+    /// One page of the cached scoped export's entries (oldest first, as the
+    /// file carries them), with coloured project pills and Previous/Next
+    /// controls. Reads state only: never fetches and never sends per frame.
     fn render_export_preview(
         &self,
-        tz: &timetrack_core::Tz,
         resolved_theme: ResolvedTheme,
         palette: &Palette,
     ) -> impl IntoElement {
-        let preview = if self.export.picker.is_range() {
-            export_preview_entries_between(
-                &self.cache.snapshot,
-                self.export.picker.range.from_ms,
-                self.export.picker.range.to_ms,
-                tz,
-            )
-        } else {
-            export_preview_entries(
-                &self.cache.snapshot,
-                self.export.picker.scope,
-                self.export.picker.anchor_ms,
-                tz,
-            )
-        };
+        let total = self.export.preview_entries.len();
+        let page = clamp_preview_page(self.export.preview_page, total);
+        let page_count = preview_page_count(total);
         let mut list = div().flex().flex_col().gap_1p5();
-        if preview.is_empty() {
+        if let Some(err) = &self.export.preview_error {
+            list = list.child(
+                div()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgba(palette.warning))
+                    .child(err.clone()),
+            );
+        } else if total == 0 {
+            let empty_text = if self.export.preview_loading {
+                "Loading preview…"
+            } else {
+                "No entries in this scope"
+            };
             list = list.child(
                 div()
                     .py_1()
                     .text_sm()
                     .text_color(rgba(palette.hint_text))
-                    .child("No entries in this scope"),
+                    .child(empty_text),
             );
-        }
-        for (i, e) in preview.iter().take(20).enumerate() {
-            let proj = self
-                .cache
-                .snapshot
-                .projects
+        } else {
+            for (i, e) in preview_page_slice(&self.export.preview_entries, page)
                 .iter()
-                .find(|p| p.id == e.project_id);
-            let project_name = proj
-                .map(|p| timetrack_core::sanitize_display(&p.name))
-                .unwrap_or_else(|| e.project_id.clone());
-            let project_colour = proj.and_then(|p| p.colour);
+                .enumerate()
+            {
+                let project_colour = self
+                    .cache
+                    .snapshot
+                    .projects
+                    .iter()
+                    .find(|p| p.name == e.project)
+                    .and_then(|p| p.colour);
+                let label = if e.description.is_empty() {
+                    "(no description)"
+                } else {
+                    e.description.as_str()
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_0p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(82.))
+                                .text_color(rgba(palette.accent))
+                                .child(e.duration.clone()),
+                        )
+                        .child(project_pill(
+                            ElementId::from(("export-proj", i as u64)),
+                            timetrack_core::sanitize_display(&e.project),
+                            project_colour,
+                            resolved_theme,
+                            palette,
+                            None,
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(rgba(palette.body_text))
+                                .child(timetrack_core::sanitize_display(label)),
+                        ),
+                );
+            }
             list = list.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .py_0p5()
+                    .justify_between()
+                    .pt_2()
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .w(px(82.))
-                            .text_color(rgba(palette.accent))
-                            .child(timetrack_core::format_duration(e.duration_ms())),
+                            .text_sm()
+                            .text_color(rgba(palette.muted_text))
+                            .child(preview_position_label(total, page)),
                     )
-                    .child(project_pill(
-                        ElementId::from(("export-proj", i as u64)),
-                        project_name,
-                        project_colour,
-                        resolved_theme,
-                        palette,
-                        None,
-                        None,
-                    ))
                     .child(
                         div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(rgba(palette.body_text))
-                            .child(timetrack_core::sanitize_display(e.label())),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.render_preview_page_button(
+                                "export-preview-prev",
+                                "Previous",
+                                -1,
+                                page > 0,
+                                palette,
+                            ))
+                            .child(self.render_preview_page_button(
+                                "export-preview-next",
+                                "Next",
+                                1,
+                                page + 1 < page_count,
+                                palette,
+                            )),
                     ),
-            );
-        }
-        if preview.len() > 20 {
-            list = list.child(
-                div()
-                    .pt_1()
-                    .text_sm()
-                    .text_color(rgba(palette.hint_text))
-                    .child(format!("… and {} more", preview.len() - 20)),
             );
         }
         section_card(palette)
@@ -480,9 +512,55 @@ impl TimetrackView {
                 div()
                     .text_sm()
                     .text_color(rgba(palette.muted_text))
-                    .child(format!("PREVIEW ({})", preview.len())),
+                    .child(format!("PREVIEW ({total})")),
             )
             .child(list)
+    }
+
+    /// One clickable preview page button; on the first/last page it stays
+    /// visibly disabled (hint text, default cursor, no click or hover), the
+    /// same convention as the anchor stepper buttons.
+    fn render_preview_page_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        delta: isize,
+        enabled: bool,
+        palette: &Palette,
+    ) -> impl IntoElement {
+        let entity = self.entity.clone();
+        let hover_bg = rgba(palette.hover_bg);
+        let mut button = div()
+            .id(ElementId::from(id))
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .text_sm()
+            .bg(rgba(palette.neutral_button_bg))
+            .text_color(if enabled {
+                rgba(palette.strong_text)
+            } else {
+                rgba(palette.hint_text)
+            })
+            .child(label);
+        if enabled {
+            button = button
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .when_some(entity, move |el, entity| {
+                    el.on_click(move |_ev, _window, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.page_export_preview(delta);
+                            cx.notify();
+                        });
+                    })
+                });
+        } else {
+            button = button.cursor_default();
+        }
+        button
     }
 
     fn render_scope_pill(
@@ -552,6 +630,7 @@ impl TimetrackView {
                             },
                             Choice::Range => view.export.picker.select_range(),
                         }
+                        view.request_export_preview(true);
                         cx.notify();
                     });
                 })

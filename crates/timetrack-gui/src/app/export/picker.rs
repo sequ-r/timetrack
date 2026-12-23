@@ -16,9 +16,9 @@
 /// One shared anchor selects which week or month the stepper and the typed
 /// day point at; all time ignores it. The typed day accepts the terminal day
 /// spelling (`YYYY-MM-DD`) parsed with the snapshot zone, exactly like the
-/// CLI's `--at`. The preview shows the first rows of the scoped export
-/// oldest first following this scope plus anchor, and the export buttons
-/// below save that scope with this anchor (all time ignores it on both).
+/// CLI's `--at`. The preview pages through the entries of the scoped export
+/// oldest first following this export scope plus anchor, and the export
+/// buttons below save that scope with this anchor (all time ignores it).
 ///
 /// A fourth choice, the custom range (#133), keeps two typed days instead
 /// of the anchor: GUI-local state, since core has no `ExportScope::Range`

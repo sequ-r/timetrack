@@ -15,7 +15,6 @@
 use super::super::service::{ExportRequest, Msg, RangeExportRequest};
 use super::super::status::{StatusKind, StatusMsg};
 use std::sync::mpsc::Sender;
-use timetrack_proto::Snapshot;
 
 /// Ask where to put an export and write it there.
 ///
@@ -555,61 +554,11 @@ pub(crate) fn export_anchor_for_save(
     }
 }
 
-/// The rows the scoped export will hold, oldest first, over the snapshot's
-/// entries with the snapshot zone (spec #19).
-///
-/// Filters with the shared core predicate ([`timetrack_core::entry_in_scope`]:
-/// `started_at` wins per ADR-0002, all time ignores the anchor), so the
-/// preview shows what the file will hold without a second service call and
-/// cannot disagree with the service bucketing. The snapshot arrives newest
-/// first; the preview re-sorts oldest first, the order a stakeholder reads.
-pub(crate) fn export_preview_entries<'a>(
-    snapshot: &'a Snapshot,
-    scope: timetrack_core::ExportScope,
-    anchor_ms: i64,
-    tz: &timetrack_core::Tz,
-) -> Vec<&'a timetrack_proto::EntryView> {
-    let mut out: Vec<&timetrack_proto::EntryView> = snapshot
-        .entries
-        .iter()
-        .filter(|e| timetrack_core::entry_in_scope(e.started_at, scope, anchor_ms, tz))
-        .collect();
-    out.sort_by_key(|e| e.started_at);
-    out
-}
-
-/// The rows a custom-range export will hold, oldest first (#133).
-///
-/// The same predicate core's [`timetrack_core::export_csv_between`] uses —
-/// each entry buckets by its `started_at` local day, inclusive at both
-/// ends — so the preview shows what the file will hold without a second
-/// service call and cannot disagree with it.
-pub(crate) fn export_preview_entries_between<'a>(
-    snapshot: &'a Snapshot,
-    from_ms: i64,
-    to_ms: i64,
-    tz: &timetrack_core::Tz,
-) -> Vec<&'a timetrack_proto::EntryView> {
-    let (from_day, to_day) = (tz.day_of(from_ms), tz.day_of(to_ms));
-    let mut out: Vec<&timetrack_proto::EntryView> = snapshot
-        .entries
-        .iter()
-        .filter(|e| {
-            let day = tz.day_of(e.started_at);
-            day >= from_day && day <= to_day
-        })
-        .collect();
-    out.sort_by_key(|e| e.started_at);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::picker::export_period_label;
     use super::*;
-    use crate::app::testsupport::{
-        day_anchor, preview_ids, preview_range_ids, preview_snapshot, utc_tz,
-    };
+    use crate::app::testsupport::{day_anchor, utc_tz};
 
     #[test]
     fn location_line_names_a_portal_grant_path() {
@@ -624,74 +573,6 @@ mod tests {
             export_location_label()
         );
         assert_eq!(export_location_text(None), export_location_label());
-    }
-
-    #[test]
-    fn preview_lists_the_scoped_rows_oldest_first() {
-        // The service sends newest first; the preview shows what the file
-        // will hold: the anchored week's rows oldest first.
-        let snap = preview_snapshot();
-        assert_eq!(
-            preview_ids(
-                &snap,
-                timetrack_core::ExportScope::Week,
-                day_anchor("2026-10-08")
-            ),
-            vec!["e2".to_string(), "e3".to_string()]
-        );
-    }
-
-    #[test]
-    fn preview_changes_with_the_anchor() {
-        let snap = preview_snapshot();
-        assert_eq!(
-            preview_ids(
-                &snap,
-                timetrack_core::ExportScope::Week,
-                day_anchor("2026-09-30")
-            ),
-            vec!["e1".to_string()]
-        );
-        assert_eq!(
-            preview_ids(
-                &snap,
-                timetrack_core::ExportScope::Month,
-                day_anchor("2026-09-30")
-            ),
-            vec!["e1".to_string()]
-        );
-        assert_eq!(
-            preview_ids(
-                &snap,
-                timetrack_core::ExportScope::Month,
-                day_anchor("2026-10-08")
-            ),
-            vec!["e2".to_string(), "e3".to_string()]
-        );
-    }
-
-    #[test]
-    fn all_time_preview_ignores_the_anchor() {
-        // A stale anchor must never narrow a full export, on screen or in
-        // the file: both anchors preview every entry oldest first.
-        let snap = preview_snapshot();
-        let all = vec!["e1".to_string(), "e2".to_string(), "e3".to_string()];
-        assert_eq!(
-            preview_ids(
-                &snap,
-                timetrack_core::ExportScope::All,
-                day_anchor("2026-09-30")
-            ),
-            all
-        );
-        assert_eq!(
-            preview_ids(
-                &snap,
-                timetrack_core::ExportScope::All,
-                day_anchor("2026-10-08")
-            ),
-            all
-        );
     }
 
     #[test]
@@ -1159,68 +1040,6 @@ mod tests {
                 "timetrack-export-range-2026-10-01..2026-10-15.csv"
             ),
             "exported 2 entries (2026-10-01..2026-10-15) to timetrack-export-range-2026-10-01..2026-10-15.csv"
-        );
-    }
-
-    #[test]
-    fn range_preview_agrees_with_core_export_between() {
-        // Preview parity (#133): the preview holds exactly the rows the
-        // file will hold — the same ids in the same oldest-first order as
-        // core's `export_csv_between` over the same days, starting at win.
-        let snap = preview_snapshot();
-        let from = day_anchor("2026-09-30");
-        let to = day_anchor("2026-10-15");
-        let store = timetrack_core::Store {
-            version: timetrack_core::STORE_VERSION,
-            projects: vec![],
-            entries: snap
-                .entries
-                .iter()
-                .map(|e| timetrack_core::Entry {
-                    id: e.id.clone(),
-                    project_id: e.project_id.clone(),
-                    description: e.description.clone(),
-                    started_at: e.started_at,
-                    ended_at: e.ended_at,
-                    source: match e.source {
-                        timetrack_proto::EntrySource::Manual => timetrack_core::EntrySource::Manual,
-                        timetrack_proto::EntrySource::QuickAdd => {
-                            timetrack_core::EntrySource::QuickAdd
-                        }
-                        timetrack_proto::EntrySource::External => {
-                            timetrack_core::EntrySource::External
-                        }
-                    },
-                    note: e.note.clone(),
-                })
-                .collect(),
-        };
-        let csv = timetrack_core::export_csv_between(&store, from, to, &utc_tz());
-        let file_ids: Vec<String> = csv
-            .lines()
-            .skip(1)
-            .map(|line| line.split(',').next().unwrap_or("").to_string())
-            .collect();
-        assert_eq!(
-            preview_range_ids(&snap, from, to),
-            file_ids,
-            "the preview shows what the file will hold"
-        );
-        assert_eq!(
-            preview_range_ids(&snap, from, to),
-            vec!["e1".to_string(), "e2".to_string(), "e3".to_string()]
-        );
-        // Boundary days are inclusive by start day, like the scoped
-        // exports: an entry starting before the range stays out even when
-        // it ends inside it.
-        assert_eq!(
-            preview_range_ids(&snap, day_anchor("2026-10-06"), day_anchor("2026-10-06")),
-            vec!["e2".to_string()]
-        );
-        assert_eq!(
-            preview_range_ids(&snap, day_anchor("2026-10-07"), day_anchor("2026-09-30")),
-            Vec::<String>::new(),
-            "a backwards range previews nothing, like the empty file"
         );
     }
 

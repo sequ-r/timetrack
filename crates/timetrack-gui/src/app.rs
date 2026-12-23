@@ -12,6 +12,7 @@ use self::dialogs::ActiveModal;
 use self::dialogs::sync::SyncCodeDialog;
 use self::export::ExportState;
 use self::export::picker::RangeEnd;
+use self::export::preview::preview_page_key_delta;
 pub(crate) use self::icons::EmbeddedIcons;
 use self::ime::ImeState;
 use self::keys::printable_char;
@@ -191,6 +192,9 @@ impl TimetrackView {
         if self.export.picker.anchor_text != before {
             changed = true;
         }
+        if (first_snapshot || snapshot_changed) && self.tab == Tab::Export {
+            self.request_export_preview(false);
+        }
         if self
             .status
             .as_ref()
@@ -255,6 +259,11 @@ impl TimetrackView {
                     {
                         self.export.last_dest = Some(dest);
                         self.export.last_via_portal = via_portal;
+                        changed = true;
+                    }
+                }
+                Ok(Msg::ExportPreview { request_id, result }) => {
+                    if self.export.apply_preview_result(request_id, result) {
                         changed = true;
                     }
                 }
@@ -501,6 +510,9 @@ impl TimetrackView {
         if ev.keystroke.key.as_str() == "tab" {
             self.settings_open = false;
             self.tab = cycle_tab(self.tab, ev.keystroke.modifiers.shift);
+            if self.tab == Tab::Export {
+                self.request_export_preview(true);
+            }
             return true;
         }
         if ev.keystroke.key.as_str() == "escape" {
@@ -512,6 +524,21 @@ impl TimetrackView {
                 self.entry_filter.clear();
                 self.selected = 0;
             }
+            return true;
+        }
+        // Above here text fields and modals have already taken the key, so
+        // Left/Right inside a day field move its caret rather than paging.
+        if self.tab == Tab::Export
+            && !self.settings_open
+            && !self.export.picker.is_typing()
+            && let Some(delta) = preview_page_key_delta(
+                &ev.keystroke.key,
+                ev.keystroke.modifiers.control,
+                ev.keystroke.modifiers.alt,
+                ev.keystroke.modifiers.platform,
+            )
+        {
+            self.page_export_preview(delta);
             return true;
         }
         let Some(ch) = ev.keystroke.key_char.as_deref() else {
@@ -580,7 +607,12 @@ impl TimetrackView {
 
     fn step_export_anchor(&mut self, delta: i32) {
         match snapshot_tz(&self.cache.snapshot) {
-            Ok(tz) => self.export.picker.step(delta, &tz),
+            Ok(tz) => {
+                if self.export.picker.is_active() {
+                    self.export.picker.step(delta, &tz);
+                    self.request_export_preview(true);
+                }
+            }
             Err(e) => self.status = Some(StatusMsg::local(e.to_string())),
         }
     }
@@ -604,7 +636,9 @@ impl TimetrackView {
             },
             "enter" => match snapshot_tz(&self.cache.snapshot) {
                 Ok(tz) => {
-                    self.export.picker.commit(&tz);
+                    if self.export.picker.commit(&tz) {
+                        self.request_export_preview(true);
+                    }
                 }
                 Err(e) => self.export.picker.error = Some(e.to_string()),
             },
@@ -641,7 +675,9 @@ impl TimetrackView {
             },
             "enter" => match snapshot_tz(&self.cache.snapshot) {
                 Ok(tz) => {
-                    self.export.picker.range.commit(&tz);
+                    if self.export.picker.range.commit(&tz) {
+                        self.request_export_preview(true);
+                    }
                 }
                 Err(e) => self.export.picker.range.error = Some(e.to_string()),
             },

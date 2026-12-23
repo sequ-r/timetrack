@@ -15,8 +15,8 @@
 use super::dialogs::entry::EntryDialog;
 use super::dialogs::project::ProjectPrompt;
 use super::dialogs::split::SplitPrompt;
-use super::export::save::{export_preview_entries, export_preview_entries_between};
 use super::status::StatusMsg;
+use timetrack_core::{export_csv_at, export_csv_between, parse_export_preview};
 use timetrack_proto::{ClientError, EntrySource, EntryView, ProjectView, Snapshot};
 
 /// One entry on `p1`, an hour long, with the given source.
@@ -116,23 +116,63 @@ pub(super) fn preview_snapshot() -> Snapshot {
     }
 }
 
-/// The ids the scoped export preview holds, oldest first.
+/// The core store equivalent of a snapshot's entries, for driving core's
+/// real export CSV builders in preview tests.
+pub(super) fn store_from_snapshot(snap: &Snapshot) -> timetrack_core::Store {
+    timetrack_core::Store {
+        version: timetrack_core::STORE_VERSION,
+        projects: snap
+            .projects
+            .iter()
+            .map(|p| timetrack_core::Project {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                colour: p.colour,
+                archived: p.archived,
+            })
+            .collect(),
+        entries: snap
+            .entries
+            .iter()
+            .map(|e| timetrack_core::Entry {
+                id: e.id.clone(),
+                project_id: e.project_id.clone(),
+                description: e.description.clone(),
+                started_at: e.started_at,
+                ended_at: e.ended_at,
+                source: match e.source {
+                    EntrySource::Manual => timetrack_core::EntrySource::Manual,
+                    EntrySource::QuickAdd => timetrack_core::EntrySource::QuickAdd,
+                    EntrySource::External => timetrack_core::EntrySource::External,
+                },
+                note: e.note.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// The ids the scoped export's CSV holds, oldest first (what the preview
+/// pages over).
 pub(super) fn preview_ids(
     snap: &Snapshot,
     scope: timetrack_core::ExportScope,
     anchor_ms: i64,
 ) -> Vec<String> {
-    export_preview_entries(snap, scope, anchor_ms, &utc_tz())
-        .iter()
-        .map(|e| e.id.clone())
+    let csv = export_csv_at(&store_from_snapshot(snap), scope, anchor_ms, &utc_tz());
+    parse_export_preview(&csv)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.id)
         .collect()
 }
 
-/// The ids the range export preview holds, oldest first (#133).
+/// The ids the range export's CSV holds, oldest first (#133).
 pub(super) fn preview_range_ids(snap: &Snapshot, from_ms: i64, to_ms: i64) -> Vec<String> {
-    export_preview_entries_between(snap, from_ms, to_ms, &utc_tz())
-        .iter()
-        .map(|e| e.id.clone())
+    let csv = export_csv_between(&store_from_snapshot(snap), from_ms, to_ms, &utc_tz());
+    parse_export_preview(&csv)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.id)
         .collect()
 }
 
