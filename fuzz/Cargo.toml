@@ -1,0 +1,35 @@
+[package]
+name = "timetrack-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+timetrack-core = { path = "../crates/timetrack-core" }
+timetrack-proto = { path = "../crates/timetrack-proto" }
+
+[[bin]]
+name = "ics_parse"
+path = "fuzz_targets/ics_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csv_import"
+path = "fuzz_targets/csv_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_frame"
+path = "fuzz_targets/proto_frame.rs"
+test = false
+doc = false
+bench = false
