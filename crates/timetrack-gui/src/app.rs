@@ -807,6 +807,10 @@ mod tests;
 #[cfg(test)]
 mod testsupport;
 
+#[cfg(test)]
+#[path = "app/tests/wiring/mod.rs"]
+mod wiring_tests;
+
 mod chrome;
 mod dialogs;
 mod export;
