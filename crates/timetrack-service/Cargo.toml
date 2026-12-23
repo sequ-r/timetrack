@@ -21,6 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ureq = { workspace = true }
+roxmltree = { workspace = true }
 uuid = { workspace = true }
 keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
