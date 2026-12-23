@@ -33,3 +33,4 @@ timetrack-core = { workspace = true, features = ["test-support"] }
 # database from a second connection, so the persist failure it injects
 # is SQLite's own, not a production test hook.
 rusqlite = { workspace = true }
+proptest = { workspace = true }
