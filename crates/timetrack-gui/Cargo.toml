@@ -46,12 +46,12 @@ async-io = { workspace = true }
 # 2.5.8 is already in the lockfile under gpui, so this adds no package.
 url = "2"
 
-# System save dialog via the desktop portal — Linux only (§16); other
-# desktops take the direct-save fallback until their native dialog
-# lands. Same backend as gpui itself: `async-io` selects zbus'
-# async-io backend, never tokio (see the workspace manifest for why
-# tokio is load-bearing absent; ashpd renamed this feature from
-# `async-std` in 0.12).
+# System save dialog via the desktop portal — Linux only (§16); Windows
+# and macOS use `rfd` below (#154), and only an unavailable portal or an
+# unexpected target uses the direct-save fallback. Same backend as gpui
+# itself: `async-io` selects zbus' async-io backend, never tokio (see the
+# workspace manifest for why tokio is load-bearing absent; ashpd renamed
+# this feature from `async-std` in 0.12).
 [target.'cfg(target_os = "linux")'.dependencies.ashpd]
 version = "0.14"
 default-features = false

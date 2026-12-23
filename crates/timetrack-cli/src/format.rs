@@ -49,6 +49,61 @@ pub(crate) fn emit_raw_to(out: &mut dyn std::io::Write, text: &str) -> std::io::
     write!(out, "{text}")
 }
 
+/// At most this many skip reasons print per refresh, however many the
+/// service sent; skipped totals stay exact on the summary line.
+const MAX_PRINTED_SKIP_REASONS: usize = 10;
+
+/// Longest one printed skip reason may be, in characters.
+const MAX_PRINTED_REASON_CHARS: usize = 160;
+
+/// The stdout lines for `timetrack refresh`: the tally line (unchanged
+/// when nothing skips) followed by bounded, sanitized skip reasons (#211).
+pub(crate) fn refresh_lines(tally: &timetrack_proto::RefreshView) -> Vec<String> {
+    let mut extra = String::new();
+    if tally.updated > 0 {
+        extra.push_str(&format!(", {} updated", tally.updated));
+    }
+    if tally.withdrawn > 0 {
+        extra.push_str(&format!(", {} withdrawn", tally.withdrawn));
+    }
+    let mut lines = vec![format!(
+        "fetched {} item(s): {} new suggestion(s), {} skipped{}",
+        tally.fetched, tally.inserted, tally.skipped, extra
+    )];
+    if tally.skipped > 0 && !tally.skip_reasons.is_empty() {
+        let reasons: Vec<String> = tally
+            .skip_reasons
+            .iter()
+            .filter_map(|r| clean_skip_reason(r))
+            .take(MAX_PRINTED_SKIP_REASONS)
+            .collect();
+        let shown = reasons.len();
+        for reason in reasons {
+            lines.push(format!("  skipped: {reason}"));
+        }
+        let remaining = tally.skipped.saturating_sub(shown);
+        if shown > 0 && remaining > 0 {
+            lines.push(format!("  and {remaining} more skipped"));
+        }
+    }
+    lines
+}
+
+fn clean_skip_reason(raw: &str) -> Option<String> {
+    let clean = timetrack_core::sanitize_display(raw);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_PRINTED_REASON_CHARS).collect();
+    Some(if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    })
+}
+
 /// A display copy of stored text for the terminal (#101): control
 /// characters from a legacy or hand-edited store become spaces, so a stored
 /// name can neither break the columns nor drive the terminal. Every line

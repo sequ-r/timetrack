@@ -58,7 +58,9 @@ pub use export::{
     export_csv, export_csv_at, export_csv_between, format_export_status, format_local_iso8601,
     month_id, parse_export_csv, week_id,
 };
-pub use ics::{ExternalItem, ExternalKind, IcsParse, NotIcs, parse_ics, parse_ics_in_window};
+pub use ics::{
+    ExternalItem, ExternalKind, IcsParse, MAX_SKIP_REASONS, NotIcs, parse_ics, parse_ics_in_window,
+};
 pub use model::{
     Entry, EntrySource, MAX_DAY, MAX_INSTANT_MS, MIN_DAY, MIN_INSTANT_MS, MS_PER_DAY, Project,
     STORE_VERSION, Store, instant_in_range, local_day_of, local_day_start,

@@ -552,6 +552,121 @@ mod tests {
     }
 
     #[test]
+    fn ics_skip_reasons_reach_the_client_over_the_socket() {
+        let (svc, dir) = service_at("ics-skip-reasons");
+        let basic = |ms: i64| {
+            timetrack_core::format_local_iso8601(ms, &timetrack_core::Tz::utc())
+                .replace(['-', ':'], "")
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let (s1, e1) = (basic(now - 1_800_000), basic(now + 1_800_000));
+
+        // Source 1: one good item plus three distinct skips (unsupported
+        // RRULE part with an escape byte in its title, missing UID, all-day).
+        let cal1 = dir.join("mixed.ics");
+        let cal1_text = format!(
+            "BEGIN:VCALENDAR\n\
+             BEGIN:VEVENT\nUID:ok-1\nSUMMARY:Real meeting\nDTSTART:{s1}Z\nDTEND:{e1}Z\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:bad-rrule\nSUMMARY:Yearly{esc}[31m review\nDTSTART:{s1}Z\nDTEND:{e1}Z\nRRULE:FREQ=YEARLY;BYWEEKNO=20\nEND:VEVENT\n\
+             BEGIN:VEVENT\nSUMMARY:No UID event\nDTSTART:{s1}Z\nDTEND:{e1}Z\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:allday-1\nSUMMARY:Company holiday\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             END:VCALENDAR\n",
+            esc = '\u{1b}',
+        );
+        std::fs::write(&cal1, cal1_text).unwrap();
+
+        // Source 2: 25 more skipped items, so the aggregate RefreshView
+        // stays capped at MAX_SKIP_REASONS while skipped stays exact.
+        let cal2 = dir.join("many-bad.ics");
+        let mut body = String::from("BEGIN:VCALENDAR\n");
+        for i in 0..25 {
+            body.push_str(&format!(
+                "BEGIN:VEVENT\nUID:bad-{i}\nSUMMARY:Broken {i}\nDTSTART:{s1}Z\nDTEND:{e1}Z\nRRULE:FREQ=HOURLY\nEND:VEVENT\n"
+            ));
+        }
+        body.push_str("END:VCALENDAR\n");
+        std::fs::write(&cal2, body).unwrap();
+
+        let path = dir.join("skip.sock");
+        let _ = serve_at(Arc::clone(&svc), path.clone()).unwrap();
+        let client = SocketClient::new(path);
+        for cal in [&cal1, &cal2] {
+            client
+                .call(Request::AddSource {
+                    kind: "ics_file".into(),
+                    locator: cal.display().to_string(),
+                    project_id: None,
+                    label: String::new(),
+                })
+                .unwrap()
+                .source()
+                .unwrap();
+        }
+
+        // Refresh just source 1: exact counts and specific reasons.
+        let first_id = client
+            .call(Request::ListSources)
+            .unwrap()
+            .sources()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.locator.ends_with("mixed.ics"))
+            .unwrap()
+            .id;
+        let tally = client
+            .call(Request::RefreshSource { id: Some(first_id) })
+            .unwrap()
+            .refresh()
+            .unwrap();
+        assert_eq!((tally.fetched, tally.inserted, tally.skipped), (1, 1, 3));
+        assert_eq!(tally.skip_reasons.len(), 3);
+        assert!(
+            tally
+                .skip_reasons
+                .iter()
+                .any(|r| r.contains("Yearly") && r.contains("BYWEEKNO")),
+            "{tally:?}"
+        );
+        assert!(
+            tally
+                .skip_reasons
+                .iter()
+                .any(|r| r.contains("No UID event") && r.contains("missing UID")),
+            "{tally:?}"
+        );
+        assert!(
+            tally
+                .skip_reasons
+                .iter()
+                .any(|r| r.contains("Company holiday") && r.contains("all-day")),
+            "{tally:?}"
+        );
+
+        // Refreshing both sources aggregates and bounds reasons overall.
+        let all = client
+            .call(Request::RefreshSource { id: None })
+            .unwrap()
+            .refresh()
+            .unwrap();
+        assert_eq!(
+            (all.fetched, all.inserted, all.skipped),
+            (1, 0, 28),
+            "{all:?}"
+        );
+        assert_eq!(all.skip_reasons.len(), timetrack_core::MAX_SKIP_REASONS);
+        for reason in all.skip_reasons.iter().chain(tally.skip_reasons.iter()) {
+            assert!(!reason.is_empty());
+            assert!(
+                !reason.chars().any(char::is_control),
+                "control char in {reason:?}"
+            );
+        }
+    }
+
+    #[test]
     fn credential_ops_round_trip_over_the_socket() {
         use crate::credentials::FakeCredentialStore;
         use std::sync::Arc;
