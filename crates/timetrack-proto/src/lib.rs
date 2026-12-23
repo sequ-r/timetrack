@@ -183,8 +183,9 @@ pub struct SuggestionView {
 /// the parser (no interval, no UID, unparseable). CalDAV refreshes
 /// (#151) also update still-pending suggestions in place and withdraw
 /// the ones their resource no longer holds; `.ics` refreshes leave
-/// both at zero. A service too old to send a field leaves it zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// both at zero. A service too old to send a field leaves it zero
+/// (or, for `skip_reasons`, empty).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RefreshView {
     pub fetched: usize,
     pub inserted: usize,
@@ -193,6 +194,10 @@ pub struct RefreshView {
     pub updated: usize,
     #[serde(default)]
     pub withdrawn: usize,
+    /// Bounded explanations of skipped items; a service too old to
+    /// send a field leaves it empty.
+    #[serde(default)]
+    pub skip_reasons: Vec<String>,
 }
 
 /// One CalDAV collection found by account discovery (#150): a URL the
@@ -1037,6 +1042,36 @@ mod tests {
         assert!(back.entries.is_empty());
         assert!(back.projects.is_empty());
         assert_eq!(back.total_ms, 0);
+    }
+
+    #[test]
+    fn refresh_view_defaults_missing_fields_and_round_trips() {
+        // A service too old to send `updated`, `withdrawn`, or
+        // `skip_reasons` still deserializes over the JSON socket frames.
+        let old: RefreshView =
+            serde_json::from_str(r#"{"fetched":3,"inserted":1,"skipped":2}"#).unwrap();
+        assert_eq!(
+            old,
+            RefreshView {
+                fetched: 3,
+                inserted: 1,
+                skipped: 2,
+                updated: 0,
+                withdrawn: 0,
+                skip_reasons: Vec::new(),
+            }
+        );
+        let current = RefreshView {
+            skip_reasons: vec!["Meeting: missing UID".into(), "Holiday: all-day".into()],
+            ..old
+        };
+        let text = serde_json::to_string(&current).unwrap();
+        assert_eq!(serde_json::from_str::<RefreshView>(&text).unwrap(), current);
+        assert_eq!(
+            crate::socket::SOCKET_API_VERSION,
+            2,
+            "additive defaulted field keeps socket API v2"
+        );
     }
 
     #[test]

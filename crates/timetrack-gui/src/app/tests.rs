@@ -18,7 +18,8 @@ use super::dialogs::source::{CredentialSave, SourceDialog, SourceRemoveConfirm};
 use super::dialogs::split::SplitPrompt;
 use super::dialogs::sync::{SyncCodeDialog, SyncDialog, SyncMode, SyncUnpairConfirm};
 use super::outcomes::{
-    delete_action, delete_project_action, merge_action, pending_outcome, remove_source_action,
+    delete_action, delete_project_action, merge_action, pending_outcome, refresh_summary,
+    remove_source_action,
 };
 use super::service::{Action, ExportCall, export_range_request, export_request};
 use super::state::{EntryFilter, display_tz, newest_quick_add, show_connecting, snapshot_tz};
@@ -478,8 +479,8 @@ fn source_outcomes_name_the_label_not_the_id() {
     );
     assert_eq!(
         pending_outcome(&Action::RefreshSources { id: None }, &snap, &sources),
-        Some(Some("calendars refreshed".to_string())),
-        "the all-sources refresh keeps its sentence"
+        Some(None),
+        "refresh reserves a slot; its label comes from the RefreshView summary"
     );
     assert_eq!(
         pending_outcome(
@@ -489,7 +490,7 @@ fn source_outcomes_name_the_label_not_the_id() {
             &snap,
             &sources
         ),
-        Some(Some("source refreshed".to_string()))
+        Some(None)
     );
     let remove = SourceRemoveConfirm {
         id: "src-1".into(),
@@ -542,6 +543,117 @@ fn source_outcomes_name_the_label_not_the_id() {
         pending_outcome(&Action::SyncRestoreConflict("c1".into()), &snap, &sources),
         Some(Some("conflict restored — sync to propagate".to_string()))
     );
+}
+
+#[test]
+fn refresh_summary_reports_counts_and_sanitized_skip_reasons() {
+    let clean = timetrack_proto::RefreshView {
+        fetched: 5,
+        inserted: 3,
+        skipped: 0,
+        updated: 1,
+        withdrawn: 0,
+        skip_reasons: Vec::new(),
+    };
+    assert_eq!(
+        refresh_summary(&clean),
+        "refreshed: 3 new suggestions, 1 updated"
+    );
+    let singular = timetrack_proto::RefreshView {
+        inserted: 1,
+        updated: 0,
+        withdrawn: 2,
+        ..clean.clone()
+    };
+    assert_eq!(
+        refresh_summary(&singular),
+        "refreshed: 1 new suggestion, 2 withdrawn"
+    );
+    let idle = timetrack_proto::RefreshView {
+        fetched: 0,
+        inserted: 0,
+        updated: 0,
+        ..clean.clone()
+    };
+    assert_eq!(refresh_summary(&idle), "refreshed: 0 new suggestions");
+
+    let with_skips = timetrack_proto::RefreshView {
+        fetched: 2,
+        inserted: 2,
+        skipped: 3,
+        updated: 0,
+        withdrawn: 1,
+        skip_reasons: vec![
+            "Meeting A: unsupported recurrence rule part BYWEEKNO".into(),
+            "Orphan: missing UID".into(),
+            "Holiday: all-day item is not suggested".into(),
+        ],
+    };
+    assert_eq!(
+        refresh_summary(&with_skips),
+        "refreshed: 2 new suggestions, 1 withdrawn, 3 skipped (Meeting A: unsupported recurrence rule part BYWEEKNO; Orphan: missing UID; Holiday: all-day item is not suggested)"
+    );
+
+    // More skipped than the three shown: notes how many more were skipped.
+    let many = timetrack_proto::RefreshView {
+        skipped: 25,
+        skip_reasons: (0..20).map(|i| format!("Item {i}: missing UID")).collect(),
+        ..with_skips.clone()
+    };
+    assert_eq!(
+        refresh_summary(&many),
+        "refreshed: 2 new suggestions, 1 withdrawn, 25 skipped (Item 0: missing UID; Item 1: missing UID; Item 2: missing UID; and 22 more)"
+    );
+
+    // Untrusted reasons from an older/newer peer: control chars, newlines,
+    // ANSI escapes and overlong text are all neutralized and bounded.
+    let long = "B".repeat(200);
+    let hostile = timetrack_proto::RefreshView {
+        fetched: 0,
+        inserted: 0,
+        skipped: 2,
+        updated: 0,
+        withdrawn: 0,
+        skip_reasons: vec![
+            "Bad\nTitle\u{1b}[31m: bad\trule\u{7}".to_string(),
+            format!("{long}: too long"),
+            "\u{1b}".to_string(), // sanitizes to whitespace only -> dropped
+        ],
+    };
+    let shown = refresh_summary(&hostile);
+    assert!(
+        !shown.chars().any(char::is_control),
+        "control char in {shown:?}"
+    );
+    assert!(!shown.contains("  "), "uncollapsed space in {shown:?}");
+    assert!(shown.contains("(Bad Title [31m: bad rule; "), "{shown}");
+    assert!(
+        shown.ends_with(&format!("{}…)", "B".repeat(100))),
+        "bounded reason: {shown}"
+    );
+    assert!(
+        !shown.contains(&"B".repeat(101)),
+        "reason over 100 chars: {shown}"
+    );
+
+    // An older service sends no skip_reasons: tally still reads cleanly.
+    let older = timetrack_proto::RefreshView {
+        skipped: 4,
+        updated: 0,
+        skip_reasons: Vec::new(),
+        ..clean
+    };
+    assert_eq!(
+        refresh_summary(&older),
+        "refreshed: 3 new suggestions, 4 skipped"
+    );
+
+    // Glossary guard: suggestion, never row/interval/draft entry.
+    for line in [refresh_summary(&clean), refresh_summary(&with_skips)] {
+        for banned in [" row", "interval", "draft entry", "report"] {
+            assert!(!line.contains(banned), "{banned} in {line}");
+        }
+    }
 }
 
 #[test]

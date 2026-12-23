@@ -81,12 +81,27 @@ pub struct ExternalItem {
     pub recurring: bool,
 }
 
+/// Hard cap on how many explanations [`IcsParse::skip_reasons`] holds.
+/// [`IcsParse::skipped`] itself is never capped.
+pub const MAX_SKIP_REASONS: usize = 20;
+
+/// Longest item label (summary or UID) inside one skip reason, in characters.
+const MAX_SKIP_LABEL_CHARS: usize = 80;
+
 /// The outcome of parsing one calendar: the usable items and how many
 /// components were skipped (no UID, no usable interval, unparseable).
+///
+/// `skip_reasons` holds up to [`MAX_SKIP_REASONS`] single-line reasons in
+/// first-seen skip order (`"<summary>: <why>"`, falling back to the UID
+/// then `"untitled item"`, control characters removed and labels bounded
+/// to `MAX_SKIP_LABEL_CHARS` characters). `skipped` is always the exact
+/// count: when more than `MAX_SKIP_REASONS` items skip, `skip_reasons.len()`
+/// is `MAX_SKIP_REASONS` while `skipped` keeps counting them all.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IcsParse {
     pub items: Vec<ExternalItem>,
     pub skipped: usize,
+    pub skip_reasons: Vec<String>,
 }
 
 /// Why a text is not a calendar at all.
@@ -166,7 +181,7 @@ pub fn parse_ics_in_window(
         std::collections::HashMap::new();
     for component in &components {
         let Some(uid) = component_uid(&component.1) else {
-            out.skipped += 1;
+            record_skip(&mut out, &component.1, "missing UID");
             continue;
         };
         let key = (uid, matches!(component.0, ExternalKind::Event));
@@ -202,7 +217,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
         for (kind, props) in members {
             match items_from_props(*kind, props, tz, from_ms, until_ms) {
                 Some(items) => out.items.extend(items),
-                None => out.skipped += 1,
+                None => record_skip(out, props, component_skip_reason(props, tz)),
             }
         }
     };
@@ -216,16 +231,20 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
     // A RANGE override or an override with its own rule rewrites every
     // later occurrence, which this subset cannot expand: refuse the
     // whole series rather than keep suggesting the old times.
-    if overrides
+    if let Some((_, refuser)) = overrides
         .iter()
-        .any(|(_, props)| override_refuses_series(props))
+        .find(|(_, props)| override_refuses_series(props))
     {
+        let reason = series_override_reason(refuser);
         out.skipped += members.len();
+        for (_, props) in members {
+            push_skip_reason(out, props, reason);
+        }
         return;
     }
     let (master_kind, master_props) = masters[0];
     let Some(base) = parse_base(master_props, tz) else {
-        out.skipped += 1;
+        record_skip(out, master_props, component_skip_reason(master_props, tz));
         standalone(&overrides, out);
         return;
     };
@@ -233,7 +252,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
         return; // The whole series is cancelled; overrides are moot.
     }
     let Some((mut starts, recurring)) = occurrence_starts(master_props, &base, tz, until_ms) else {
-        out.skipped += 1;
+        record_skip(out, master_props, occurrence_skip_reason(master_props, tz));
         standalone(&overrides, out);
         return;
     };
@@ -249,7 +268,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
             Some(instant) => {
                 by_rid.insert(instant, component);
             }
-            None => out.skipped += 1,
+            None => record_skip(out, &component.1, "malformed RECURRENCE-ID"),
         }
     }
     starts.retain(|s| !by_rid.contains_key(s));
@@ -275,7 +294,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
                 items.push(item);
             }
             Some(_) => {}
-            None => out.skipped += 1,
+            None => record_skip(out, props, override_skip_reason(props)),
         }
     }
     items.sort_by_key(|i| i.started_at);
@@ -289,6 +308,163 @@ fn override_refuses_series(props: &[Prop]) -> bool {
         return true;
     }
     get(props, "RECURRENCE-ID").is_some_and(|rid| rid.param("RANGE").is_some())
+}
+
+fn series_override_reason(props: &[Prop]) -> &'static str {
+    if get(props, "RECURRENCE-ID").is_some_and(|rid| rid.param("RANGE").is_some()) {
+        "unsupported RANGE override"
+    } else {
+        "unsupported recurrence rule on an override"
+    }
+}
+
+/// Count one more skipped component and, while under [`MAX_SKIP_REASONS`],
+/// keep a one-line explanation for it.
+fn record_skip(out: &mut IcsParse, props: &[Prop], reason: &str) {
+    out.skipped += 1;
+    push_skip_reason(out, props, reason);
+}
+
+/// Append one reason without ever exceeding [`MAX_SKIP_REASONS`].
+fn push_skip_reason(out: &mut IcsParse, props: &[Prop], reason: &str) {
+    if out.skip_reasons.len() < MAX_SKIP_REASONS {
+        out.skip_reasons
+            .push(format!("{}: {reason}", item_label(props)));
+    }
+}
+
+/// Summary (unescaped), else UID, else `"untitled item"`, cleaned of
+/// control characters and bounded so a terminal/UI line cannot be spoofed.
+fn item_label(props: &[Prop]) -> String {
+    if let Some(p) = get(props, "SUMMARY") {
+        let label = bounded_label(&unescape_text(&p.value));
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    if let Some(uid) = component_uid(props) {
+        let label = bounded_label(&uid);
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    "untitled item".to_string()
+}
+
+fn bounded_label(text: &str) -> String {
+    let clean = crate::sanitize_display(text);
+    let joined = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = joined.chars();
+    let head: String = chars.by_ref().take(MAX_SKIP_LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn is_date_only(prop: &Prop) -> bool {
+    prop.param("VALUE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+        || !prop.value.trim().contains('T')
+}
+
+fn unknown_tz(prop: &Prop) -> bool {
+    !prop.value.trim().ends_with(['Z', 'z'])
+        && prop
+            .param("TZID")
+            .is_some_and(|tzid| Tz::parse(tzid).is_none())
+}
+
+/// Why `parse_base` refused `props`, when it did. Runs only on the skip
+/// path, so the success path pays nothing for explanations.
+fn base_skip_reason(props: &[Prop], tz: &Tz) -> Option<&'static str> {
+    let dtstart = get(props, "DTSTART")?;
+    let dtend = get(props, "DTEND");
+    if is_date_only(dtstart) || dtend.is_some_and(is_date_only) {
+        return Some("all-day item is not suggested");
+    }
+    if unknown_tz(dtstart) || dtend.is_some_and(unknown_tz) {
+        return Some("unknown timezone");
+    }
+    let started = prop_instant(dtstart, tz)?;
+    let Some(ended) = interval_end(props, tz, started) else {
+        let has_end = ["DTEND", "DURATION", "DUE"]
+            .iter()
+            .any(|name| get(props, name).is_some());
+        return Some(if has_end {
+            "no usable start/end time"
+        } else {
+            "missing end time (DTEND/DURATION/DUE)"
+        });
+    };
+    if ended <= started || !crate::instant_in_range(started) || !crate::instant_in_range(ended) {
+        return Some("no usable start/end time");
+    }
+    None
+}
+
+/// Why `items_from_props` refused `props` (start/end first, then rule).
+fn component_skip_reason(props: &[Prop], tz: &Tz) -> &'static str {
+    if get(props, "DTSTART").is_none() {
+        return "missing start time (DTSTART)";
+    }
+    if let Some(reason) = base_skip_reason(props, tz) {
+        return reason;
+    }
+    occurrence_skip_reason(props, tz)
+}
+
+/// Why `occurrence_starts` refused `props`, given a parsed base.
+fn occurrence_skip_reason(props: &[Prop], tz: &Tz) -> &'static str {
+    if get(props, "EXRULE").is_some() {
+        return "unsupported recurrence rule (EXRULE)";
+    }
+    if props.iter().filter(|p| p.name == "RRULE").count() > 1 {
+        return "unsupported recurrence rule (multiple RRULEs)";
+    }
+    if rdate_starts(props, tz).is_none() {
+        return "unsupported RDATE value";
+    }
+    if let Some(rrule) = get(props, "RRULE") {
+        return rrule_skip_reason(&rrule.value);
+    }
+    "unsupported recurrence rule"
+}
+
+fn rrule_skip_reason(value: &str) -> &'static str {
+    for part in value.split(';') {
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        match key.trim().to_ascii_uppercase().as_str() {
+            "BYSECOND" => return "unsupported recurrence rule part BYSECOND",
+            "BYYEARDAY" => return "unsupported recurrence rule part BYYEARDAY",
+            "BYWEEKNO" => return "unsupported recurrence rule part BYWEEKNO",
+            "FREQ"
+                if !matches!(
+                    val.trim().to_ascii_uppercase().as_str(),
+                    "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
+                ) =>
+            {
+                return "unsupported recurrence rule (FREQ)";
+            }
+            "BYDAY" | "BYMONTHDAY" | "BYMONTH" | "BYHOUR" | "BYMINUTE" | "BYSETPOS" => {}
+            other if other.starts_with("BY") => {
+                return "unsupported recurrence rule part";
+            }
+            _ => {}
+        }
+    }
+    "unsupported recurrence rule"
+}
+
+fn override_skip_reason(props: &[Prop]) -> &'static str {
+    if get(props, "DTSTART").is_some_and(is_date_only) {
+        "all-day item is not suggested"
+    } else {
+        "no usable start/end time"
+    }
 }
 
 /// One override as its own item: its written interval and summary,
@@ -2102,5 +2278,154 @@ mod tests {
         assert_eq!(parse_duration_ms("P1Y"), None);
         assert_eq!(parse_duration_ms("PT"), None);
         assert_eq!(parse_duration_ms("P2W"), Some(14 * 86_400_000));
+    }
+
+    #[test]
+    fn skip_reasons_name_the_item_and_the_cause() {
+        let text = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\nUID:good-1\nSUMMARY:Good event\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:allday\nSUMMARY:Holiday\nDTSTART;VALUE=DATE:20260106\nDTEND;VALUE=DATE:20260107\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nSUMMARY:Orphan meeting\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:uid-only@x\nSUMMARY:\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u6\nSUMMARY:Yearly sync\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=YEARLY;BYWEEKNO=20\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u7\nSUMMARY:Seconds\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=DAILY;BYSECOND=1\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u8\nSUMMARY:Hourly\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=HOURLY\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u9\nSUMMARY:Old rule\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=DAILY;COUNT=2\nEXRULE:FREQ=WEEKLY\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u10\nSUMMARY:No end\nDTSTART:20260105T100000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u11\nSUMMARY:Backwards\nDTSTART:20260105T110000Z\nDTEND:20260105T100000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u12\nSUMMARY:Zone missing\nDTSTART;TZID=No/Such:20260105T100000\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u13\nSUMMARY:Date rdate\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRDATE;VALUE=DATE:20260106\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:series\nSUMMARY:Weekly team\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=2\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:series\nSUMMARY:Broken override\nRECURRENCE-ID:not-a-date\nDTSTART:20260106T100000Z\nDTEND:20260106T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:range\nSUMMARY:Range series\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:range\nSUMMARY:Range move\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260112T100000Z\nDTSTART:20260112T110000Z\nDTEND:20260112T120000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:rrseries\nSUMMARY:Rule series\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:rrseries\nSUMMARY:Rule override\nRECURRENCE-ID:20260112T100000Z\nDTSTART:20260112T110000Z\nDTEND:20260112T120000Z\nRRULE:FREQ=DAILY\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:ovfail\nSUMMARY:Master weekly\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=2\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:ovfail\nSUMMARY:Bad override\nRECURRENCE-ID:20260112T100000Z\nDTSTART:20260112T100000Z\nDTEND:20260112T090000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:brokenmaster\nSUMMARY:Broken master\nDTSTART:20260105T100000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:brokenmaster\nSUMMARY:Standalone override\nRECURRENCE-ID:20260105T100000Z\nDTSTART:20260106T100000Z\nDTEND:20260106T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:brokenmaster\nSUMMARY:Override without start\nRECURRENCE-ID:20260112T100000Z\nEND:VEVENT\n",
+            "END:VCALENDAR\n",
+        );
+        let out = parse_ics(text, &Tz::utc()).unwrap();
+        // Missing-UID components count first (before grouping), then groups
+        // in first-appearance order. RANGE and override-RRULE refusals add
+        // members.len() = 2 to skipped each and yield no items; the
+        // broken master's overrides still run standalone (one expands).
+        assert_eq!(out.items.len(), 5, "{out:?}");
+        assert_eq!(out.skipped, 20, "{out:?}");
+        let expected = [
+            "Orphan meeting: missing UID",
+            "untitled item: missing UID",
+            "Holiday: all-day item is not suggested",
+            "uid-only@x: missing start time (DTSTART)",
+            "Yearly sync: unsupported recurrence rule part BYWEEKNO",
+            "Seconds: unsupported recurrence rule part BYSECOND",
+            "Hourly: unsupported recurrence rule (FREQ)",
+            "Old rule: unsupported recurrence rule (EXRULE)",
+            "No end: missing end time (DTEND/DURATION/DUE)",
+            "Backwards: no usable start/end time",
+            "Zone missing: unknown timezone",
+            "Date rdate: unsupported RDATE value",
+            "Broken override: malformed RECURRENCE-ID",
+            "Range series: unsupported RANGE override",
+            "Range move: unsupported RANGE override",
+            "Rule series: unsupported recurrence rule on an override",
+            "Rule override: unsupported recurrence rule on an override",
+            "Bad override: no usable start/end time",
+            "Broken master: missing end time (DTEND/DURATION/DUE)",
+            "Override without start: missing start time (DTSTART)",
+        ];
+        assert_eq!(out.skip_reasons, expected);
+        assert!(out.skip_reasons.iter().all(|r| !r.is_empty()));
+    }
+
+    #[test]
+    fn skip_reasons_strip_control_characters_and_bound_labels() {
+        let long_summary = "A".repeat(200);
+        let (esc, nel, bel) = ('\u{1b}', '\u{85}', '\u{7}');
+        let text = format!(
+            "BEGIN:VCALENDAR\n\
+             BEGIN:VEVENT\nUID:esc\nSUMMARY:Evil{esc}[31m Red{nel}Title\tX\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:uid{bel}-ctrl\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             BEGIN:VEVENT\nSUMMARY:{bel}{esc}\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:long\nSUMMARY:{long_summary}\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             END:VCALENDAR\n"
+        );
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 4);
+        assert_eq!(out.skip_reasons.len(), 4);
+        // The UID-less component skips during grouping, before any group runs.
+        assert_eq!(out.skip_reasons[0], "untitled item: missing UID");
+        assert_eq!(
+            out.skip_reasons[1],
+            "Evil [31m Red Title X: all-day item is not suggested"
+        );
+        assert_eq!(
+            out.skip_reasons[2],
+            "uid -ctrl: all-day item is not suggested"
+        );
+        let expected_long = format!("{}…: all-day item is not suggested", "A".repeat(80));
+        assert_eq!(out.skip_reasons[3], expected_long);
+        for reason in &out.skip_reasons {
+            assert!(!reason.is_empty());
+            assert!(
+                !reason.chars().any(char::is_control),
+                "control char in {reason:?}"
+            );
+            assert!(
+                !reason.contains("  "),
+                "uncollapsed whitespace in {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_reasons_respect_cap_while_skipped_stays_exact() {
+        let mut text = String::from("BEGIN:VCALENDAR\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "BEGIN:VEVENT\nSUMMARY:No UID {i}\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n"
+            ));
+        }
+        text.push_str("END:VCALENDAR\n");
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 100);
+        assert_eq!(out.skip_reasons.len(), MAX_SKIP_REASONS);
+        assert!(out.skip_reasons[0].starts_with("No UID 0: missing UID"));
+
+        // One refused series of 30 components adds all 30 to skipped
+        // (members.len()) but never pushes more than MAX_SKIP_REASONS.
+        let mut series = String::from("BEGIN:VCALENDAR\n");
+        series.push_str("BEGIN:VEVENT\nUID:s\nSUMMARY:Master\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=10\nEND:VEVENT\n");
+        for i in 0..29 {
+            let day = 12 + (i % 10);
+            series.push_str(&format!(
+                "BEGIN:VEVENT\nUID:s\nSUMMARY:Move {i}\nRECURRENCE-ID;RANGE=THISANDFUTURE:202601{day:02}T100000Z\nDTSTART:202601{day:02}T110000Z\nEND:VEVENT\n"
+            ));
+        }
+        series.push_str("END:VCALENDAR\n");
+        let out = parse_ics(&series, &Tz::utc()).unwrap();
+        assert_eq!(out.items.len(), 0);
+        assert_eq!(out.skipped, 30);
+        assert_eq!(out.skip_reasons.len(), MAX_SKIP_REASONS);
+        assert!(
+            out.skip_reasons
+                .iter()
+                .all(|r| r.ends_with(": unsupported RANGE override"))
+        );
+
+        // Partial capacity left over from earlier skips also stays bounded.
+        let mut mixed = String::from("BEGIN:VCALENDAR\n");
+        for i in 0..18 {
+            mixed.push_str(&format!("BEGIN:VEVENT\nSUMMARY:Early {i}\nEND:VEVENT\n"));
+        }
+        mixed.push_str(&series.replacen("BEGIN:VCALENDAR\n", "", 1));
+        let out = parse_ics(&mixed, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 48);
+        assert_eq!(out.skip_reasons.len(), MAX_SKIP_REASONS);
     }
 }

@@ -156,6 +156,7 @@ impl EntryService {
                 total.skipped += tally.skipped;
                 total.updated += tally.updated;
                 total.withdrawn += tally.withdrawn;
+                extend_skip_reasons(&mut total.skip_reasons, &tally.skip_reasons);
                 continue;
             }
             for text in fetch_source_texts(src, &*credentials)? {
@@ -165,6 +166,7 @@ impl EntryService {
                     })?;
                 total.fetched += parsed.items.len();
                 total.skipped += parsed.skipped;
+                extend_skip_reasons(&mut total.skip_reasons, &parsed.skip_reasons);
                 let g = lock(&self.inner);
                 let ts = g.now_ms();
                 total.inserted += g
@@ -249,6 +251,7 @@ impl EntryService {
         for (resource, parsed) in &parsed_all {
             tally.fetched += parsed.items.len();
             tally.skipped += parsed.skipped;
+            extend_skip_reasons(&mut tally.skip_reasons, &parsed.skip_reasons);
             let counts = g
                 .store
                 .reconcile_caldav_resource(&src.id, &resource.href, &parsed.items, ts)
@@ -611,6 +614,13 @@ impl EntryService {
             })
             .collect())
     }
+}
+
+/// Append skip explanations up to the overall MAX_SKIP_REASONS cap;
+/// skipped counts stay exact beyond it.
+fn extend_skip_reasons(into: &mut Vec<String>, reasons: &[String]) {
+    let room = core::MAX_SKIP_REASONS.saturating_sub(into.len());
+    into.extend(reasons.iter().take(room).cloned());
 }
 
 /// Resolve an external source id or unique prefix against the store (#172).

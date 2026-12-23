@@ -16,7 +16,7 @@ use crate::format::{
     confirmed, disp, emit_to, export_file_status, filtered_entries, find_entry, find_project,
     find_source, list_json, now_ms, parse_colour, parse_duration, parse_export_anchor,
     parse_export_scope, parse_when, pick_project, plan_import, read_piped_confirmation,
-    snapshot_tz, status_json,
+    refresh_lines, snapshot_tz, status_json,
 };
 use clap::CommandFactory;
 use timetrack_proto::{EntryView, ProjectView, Snapshot};
@@ -1475,6 +1475,7 @@ fn dispatch_covers_all_top_level_command_groups() {
                                 updated: 0,
                                 withdrawn: 0,
                                 skipped: 0,
+                                skip_reasons: Vec::new(),
                             })
                         }
                         Request::ListSuggestions => {
@@ -1672,6 +1673,81 @@ fn dispatch_covers_all_top_level_command_groups() {
     assert!(reqs.iter().any(|r| matches!(r, Request::SyncRepair)));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_output_prints_sanitized_bounded_skip_reasons() {
+    let plain = timetrack_proto::RefreshView {
+        fetched: 3,
+        inserted: 2,
+        skipped: 0,
+        updated: 0,
+        withdrawn: 0,
+        skip_reasons: Vec::new(),
+    };
+    assert_eq!(
+        refresh_lines(&plain),
+        vec!["fetched 3 item(s): 2 new suggestion(s), 0 skipped"]
+    );
+
+    let caldav_clean = timetrack_proto::RefreshView {
+        updated: 2,
+        withdrawn: 1,
+        ..plain
+    };
+    assert_eq!(
+        refresh_lines(&caldav_clean),
+        vec!["fetched 3 item(s): 2 new suggestion(s), 0 skipped, 2 updated, 1 withdrawn"]
+    );
+
+    let with_skips = timetrack_proto::RefreshView {
+        skipped: 3,
+        skip_reasons: vec![
+            "Yearly review: unsupported recurrence rule part BYWEEKNO".into(),
+            "Evil\u{1b}[31m title\nnext\tline: missing UID".to_string(),
+            "Holiday: all-day item is not suggested".into(),
+        ],
+        ..caldav_clean
+    };
+    let lines = refresh_lines(&with_skips);
+    assert_eq!(
+        lines,
+        vec![
+            "fetched 3 item(s): 2 new suggestion(s), 3 skipped, 2 updated, 1 withdrawn",
+            "  skipped: Yearly review: unsupported recurrence rule part BYWEEKNO",
+            "  skipped: Evil [31m title next line: missing UID",
+            "  skipped: Holiday: all-day item is not suggested",
+        ]
+    );
+
+    // Truncation: at most 10 reasons print, with the exact remainder counted.
+    let many = timetrack_proto::RefreshView {
+        fetched: 0,
+        inserted: 0,
+        skipped: 28,
+        updated: 0,
+        withdrawn: 0,
+        skip_reasons: (0..20).map(|i| format!("Item {i}: missing UID")).collect(),
+    };
+    let many_lines = refresh_lines(&many);
+    assert_eq!(
+        many_lines.len(),
+        12,
+        "header + 10 reasons + remainder: {many_lines:?}"
+    );
+    assert_eq!(many_lines[1], "  skipped: Item 0: missing UID");
+    assert_eq!(many_lines[10], "  skipped: Item 9: missing UID");
+    assert_eq!(many_lines[11], "  and 18 more skipped");
+
+    // Older service without skip_reasons: header only, no empty lines.
+    let older = timetrack_proto::RefreshView {
+        skip_reasons: Vec::new(),
+        ..many
+    };
+    assert_eq!(
+        refresh_lines(&older),
+        vec!["fetched 0 item(s): 0 new suggestion(s), 28 skipped"]
+    );
 }
 
 /// Render the complete CLI reference (root help plus every subcommand's long
