@@ -13,7 +13,66 @@ use super::dialogs::merge::MergeConfirm;
 use super::dialogs::source::SourceRemoveConfirm;
 use super::service::Action;
 use super::state::{project_display, source_display};
-use timetrack_proto::{Snapshot, SourceView};
+use timetrack_proto::{RefreshView, Snapshot, SourceView};
+
+/// How many skip reasons the footer shows inline (the CLI lists more).
+const MAX_STATUS_SKIP_REASONS: usize = 3;
+
+/// Longest one sanitized skip reason may be in the footer status.
+const MAX_STATUS_REASON_CHARS: usize = 100;
+
+/// The footer line for a completed source refresh (#211), built from the
+/// returned `RefreshView` rather than a fixed "refreshed" label.
+pub(super) fn refresh_summary(view: &RefreshView) -> String {
+    let mut parts = vec![format!(
+        "{} new suggestion{}",
+        view.inserted,
+        if view.inserted == 1 { "" } else { "s" }
+    )];
+    if view.updated > 0 {
+        parts.push(format!("{} updated", view.updated));
+    }
+    if view.withdrawn > 0 {
+        parts.push(format!("{} withdrawn", view.withdrawn));
+    }
+    if view.skipped > 0 {
+        parts.push(format!("{} skipped", view.skipped));
+    }
+    let mut text = format!("refreshed: {}", parts.join(", "));
+    if view.skipped > 0 && !view.skip_reasons.is_empty() {
+        let reasons: Vec<String> = view
+            .skip_reasons
+            .iter()
+            .filter_map(|r| clean_reason(r))
+            .take(MAX_STATUS_SKIP_REASONS)
+            .collect();
+        if !reasons.is_empty() {
+            let mut inner = reasons.join("; ");
+            let remaining = view.skipped.saturating_sub(reasons.len());
+            if remaining > 0 {
+                inner.push_str(&format!("; and {remaining} more"));
+            }
+            text.push_str(&format!(" ({inner})"));
+        }
+    }
+    text
+}
+
+/// One-line, control-free, bounded copy of a skip reason for the footer.
+fn clean_reason(raw: &str) -> Option<String> {
+    let clean = timetrack_core::sanitize_display(raw);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_STATUS_REASON_CHARS).collect();
+    Some(if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    })
+}
 
 /// The action a confirmed merge sends. Shared by the second `m` and the
 /// banner's Confirm button.
@@ -52,6 +111,9 @@ pub(super) fn pending_outcome(
         | Action::InstallUpdate { .. }
         | Action::PickSyncFolder => return None,
         Action::StartService | Action::SyncShowCode => None,
+        // Reserves the outcome slot; the label is the RefreshView summary
+        // that arrives right after ActionOk (#211).
+        Action::RefreshSources { .. } => None,
         Action::QuickAdd { project, ms } => Some(format!(
             "added {} to {}",
             timetrack_core::format_compact(*ms),
@@ -95,10 +157,6 @@ pub(super) fn pending_outcome(
         Action::SetText { .. } => Some("entry text updated".to_string()),
         Action::SplitEntry { .. } => Some("entry split".to_string()),
         Action::MergeEntries { ids } => Some(format!("merged {} entries", ids.len())),
-        Action::RefreshSources { id } => Some(match id {
-            None => "calendars refreshed".to_string(),
-            Some(_) => "source refreshed".to_string(),
-        }),
         Action::ConfirmSuggestion(_) => Some("suggestion added".to_string()),
         Action::DismissSuggestion(_) => Some("suggestion dismissed".to_string()),
         Action::AddSource { label, locator, .. } => Some(format!("created source {}", {

@@ -11,7 +11,7 @@
 //! `source-remove-credential`, `source-remove`).
 
 use crate::Command;
-use crate::format::{disp, emit, find_project, find_source, snapshot_tz};
+use crate::format::{disp, emit, find_project, find_source, refresh_lines, snapshot_tz};
 use anyhow::Result;
 use std::io::IsTerminal;
 use timetrack_proto::Client;
@@ -194,19 +194,9 @@ pub(crate) fn handle(client: &Client, command: Command) -> Result<()> {
 
         Command::Refresh { id } => {
             let tally = client.refresh_source(id.as_deref())?;
-            // CalDAV refreshes (#151) also update and withdraw; the
-            // suffix stays silent at zero so `.ics` output is unchanged.
-            let mut extra = String::new();
-            if tally.updated > 0 {
-                extra.push_str(&format!(", {} updated", tally.updated));
+            for line in refresh_lines(&tally) {
+                emit(&line);
             }
-            if tally.withdrawn > 0 {
-                extra.push_str(&format!(", {} withdrawn", tally.withdrawn));
-            }
-            emit(&format!(
-                "fetched {} item(s): {} new suggestion(s), {} skipped{}",
-                tally.fetched, tally.inserted, tally.skipped, extra
-            ));
         }
 
         Command::Suggestions { json } => {

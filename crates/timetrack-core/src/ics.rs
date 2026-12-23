@@ -45,7 +45,7 @@
 //! | `BYHOUR`, `BYMINUTE` (`DTSTART`'s seconds are kept) | Supported |
 //! | `BYSETPOS` (within each `FREQ` period: day, week, month, or year) | Supported |
 //! | `BYSECOND`, `BYYEARDAY`, `BYWEEKNO`, unknown `BY*` parts | Refused |
-//! | `WKST=MO` | Supported; any other `WKST` is refused |
+//! | `WKST` (all seven weekday codes, case-insensitive; default `MO`; used for `WEEKLY`, ignored otherwise) | Supported; unknown codes are refused |
 //! | `EXDATE` (date-time lists; unparseable values are ignored) | Supported |
 //! | `RDATE` (date-time lists) | Supported; `VALUE=DATE`/`VALUE=PERIOD` are refused |
 //! | `EXRULE`, more than one `RRULE` | Refused |
@@ -81,12 +81,27 @@ pub struct ExternalItem {
     pub recurring: bool,
 }
 
+/// Hard cap on how many explanations [`IcsParse::skip_reasons`] holds.
+/// [`IcsParse::skipped`] itself is never capped.
+pub const MAX_SKIP_REASONS: usize = 20;
+
+/// Longest item label (summary or UID) inside one skip reason, in characters.
+const MAX_SKIP_LABEL_CHARS: usize = 80;
+
 /// The outcome of parsing one calendar: the usable items and how many
 /// components were skipped (no UID, no usable interval, unparseable).
+///
+/// `skip_reasons` holds up to [`MAX_SKIP_REASONS`] single-line reasons in
+/// first-seen skip order (`"<summary>: <why>"`, falling back to the UID
+/// then `"untitled item"`, control characters removed and labels bounded
+/// to `MAX_SKIP_LABEL_CHARS` characters). `skipped` is always the exact
+/// count: when more than `MAX_SKIP_REASONS` items skip, `skip_reasons.len()`
+/// is `MAX_SKIP_REASONS` while `skipped` keeps counting them all.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IcsParse {
     pub items: Vec<ExternalItem>,
     pub skipped: usize,
+    pub skip_reasons: Vec<String>,
 }
 
 /// Why a text is not a calendar at all.
@@ -107,16 +122,17 @@ pub fn parse_ics(text: &str, tz: &Tz) -> Result<IcsParse, NotIcs> {
 /// 10:00 across DST. The supported subset covers what calendar UIs
 /// actually emit: `FREQ` daily/weekly/monthly/yearly, `INTERVAL`,
 /// `COUNT`, `UNTIL`, `BYDAY` (with month ordinals), `BYMONTHDAY`,
-/// `BYMONTH`, `BYHOUR`, `BYMINUTE`, `BYSETPOS`, `WKST=MO` (the default
-/// week start), `EXDATE` exclusions, `RDATE` additions, and
-/// `RECURRENCE-ID` overrides of single occurrences (a cancelled
-/// override drops its occurrence; components sharing a UID expand as
-/// one series). Anything else — another `FREQ`, `BYSECOND`,
-/// `BYYEARDAY`, `BYWEEKNO`, a non-Monday `WKST`, an unknown `BY*`
-/// part, `EXRULE`, a `RANGE` override, or a malformed token — refuses
-/// the whole component into [`IcsParse::skipped`], never silently
-/// mis-expanding an ignored rule into wrong occurrences. The module
-/// documentation carries the full conformance matrix.
+/// `BYMONTH`, `BYHOUR`, `BYMINUTE`, `BYSETPOS`, `WKST` (any weekday
+/// code, defaulting to `MO`, and honoured for `WEEKLY`), `EXDATE`
+/// exclusions, `RDATE` additions, and `RECURRENCE-ID` overrides of
+/// single occurrences (a cancelled override drops its occurrence;
+/// components sharing a UID expand as one series). Anything else —
+/// another `FREQ`, `BYSECOND`, `BYYEARDAY`, `BYWEEKNO`, an unknown
+/// `WKST` code, an unknown `BY*` part, `EXRULE`, a `RANGE` override,
+/// or a malformed token — refuses the whole component into
+/// [`IcsParse::skipped`], never silently mis-expanding an ignored rule
+/// into wrong occurrences. The module documentation carries the full
+/// conformance matrix.
 pub fn parse_ics_in_window(
     text: &str,
     tz: &Tz,
@@ -165,7 +181,7 @@ pub fn parse_ics_in_window(
         std::collections::HashMap::new();
     for component in &components {
         let Some(uid) = component_uid(&component.1) else {
-            out.skipped += 1;
+            record_skip(&mut out, &component.1, "missing UID");
             continue;
         };
         let key = (uid, matches!(component.0, ExternalKind::Event));
@@ -201,7 +217,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
         for (kind, props) in members {
             match items_from_props(*kind, props, tz, from_ms, until_ms) {
                 Some(items) => out.items.extend(items),
-                None => out.skipped += 1,
+                None => record_skip(out, props, component_skip_reason(props, tz)),
             }
         }
     };
@@ -215,16 +231,20 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
     // A RANGE override or an override with its own rule rewrites every
     // later occurrence, which this subset cannot expand: refuse the
     // whole series rather than keep suggesting the old times.
-    if overrides
+    if let Some((_, refuser)) = overrides
         .iter()
-        .any(|(_, props)| override_refuses_series(props))
+        .find(|(_, props)| override_refuses_series(props))
     {
+        let reason = series_override_reason(refuser);
         out.skipped += members.len();
+        for (_, props) in members {
+            push_skip_reason(out, props, reason);
+        }
         return;
     }
     let (master_kind, master_props) = masters[0];
     let Some(base) = parse_base(master_props, tz) else {
-        out.skipped += 1;
+        record_skip(out, master_props, component_skip_reason(master_props, tz));
         standalone(&overrides, out);
         return;
     };
@@ -232,7 +252,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
         return; // The whole series is cancelled; overrides are moot.
     }
     let Some((mut starts, recurring)) = occurrence_starts(master_props, &base, tz, until_ms) else {
-        out.skipped += 1;
+        record_skip(out, master_props, occurrence_skip_reason(master_props, tz));
         standalone(&overrides, out);
         return;
     };
@@ -248,7 +268,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
             Some(instant) => {
                 by_rid.insert(instant, component);
             }
-            None => out.skipped += 1,
+            None => record_skip(out, &component.1, "malformed RECURRENCE-ID"),
         }
     }
     starts.retain(|s| !by_rid.contains_key(s));
@@ -274,7 +294,7 @@ fn emit_group(members: &[&Component], tz: &Tz, from_ms: i64, until_ms: i64, out:
                 items.push(item);
             }
             Some(_) => {}
-            None => out.skipped += 1,
+            None => record_skip(out, props, override_skip_reason(props)),
         }
     }
     items.sort_by_key(|i| i.started_at);
@@ -288,6 +308,163 @@ fn override_refuses_series(props: &[Prop]) -> bool {
         return true;
     }
     get(props, "RECURRENCE-ID").is_some_and(|rid| rid.param("RANGE").is_some())
+}
+
+fn series_override_reason(props: &[Prop]) -> &'static str {
+    if get(props, "RECURRENCE-ID").is_some_and(|rid| rid.param("RANGE").is_some()) {
+        "unsupported RANGE override"
+    } else {
+        "unsupported recurrence rule on an override"
+    }
+}
+
+/// Count one more skipped component and, while under [`MAX_SKIP_REASONS`],
+/// keep a one-line explanation for it.
+fn record_skip(out: &mut IcsParse, props: &[Prop], reason: &str) {
+    out.skipped += 1;
+    push_skip_reason(out, props, reason);
+}
+
+/// Append one reason without ever exceeding [`MAX_SKIP_REASONS`].
+fn push_skip_reason(out: &mut IcsParse, props: &[Prop], reason: &str) {
+    if out.skip_reasons.len() < MAX_SKIP_REASONS {
+        out.skip_reasons
+            .push(format!("{}: {reason}", item_label(props)));
+    }
+}
+
+/// Summary (unescaped), else UID, else `"untitled item"`, cleaned of
+/// control characters and bounded so a terminal/UI line cannot be spoofed.
+fn item_label(props: &[Prop]) -> String {
+    if let Some(p) = get(props, "SUMMARY") {
+        let label = bounded_label(&unescape_text(&p.value));
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    if let Some(uid) = component_uid(props) {
+        let label = bounded_label(&uid);
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    "untitled item".to_string()
+}
+
+fn bounded_label(text: &str) -> String {
+    let clean = crate::sanitize_display(text);
+    let joined = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = joined.chars();
+    let head: String = chars.by_ref().take(MAX_SKIP_LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn is_date_only(prop: &Prop) -> bool {
+    prop.param("VALUE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+        || !prop.value.trim().contains('T')
+}
+
+fn unknown_tz(prop: &Prop) -> bool {
+    !prop.value.trim().ends_with(['Z', 'z'])
+        && prop
+            .param("TZID")
+            .is_some_and(|tzid| Tz::parse(tzid).is_none())
+}
+
+/// Why `parse_base` refused `props`, when it did. Runs only on the skip
+/// path, so the success path pays nothing for explanations.
+fn base_skip_reason(props: &[Prop], tz: &Tz) -> Option<&'static str> {
+    let dtstart = get(props, "DTSTART")?;
+    let dtend = get(props, "DTEND");
+    if is_date_only(dtstart) || dtend.is_some_and(is_date_only) {
+        return Some("all-day item is not suggested");
+    }
+    if unknown_tz(dtstart) || dtend.is_some_and(unknown_tz) {
+        return Some("unknown timezone");
+    }
+    let started = prop_instant(dtstart, tz)?;
+    let Some(ended) = interval_end(props, tz, started) else {
+        let has_end = ["DTEND", "DURATION", "DUE"]
+            .iter()
+            .any(|name| get(props, name).is_some());
+        return Some(if has_end {
+            "no usable start/end time"
+        } else {
+            "missing end time (DTEND/DURATION/DUE)"
+        });
+    };
+    if ended <= started || !crate::instant_in_range(started) || !crate::instant_in_range(ended) {
+        return Some("no usable start/end time");
+    }
+    None
+}
+
+/// Why `items_from_props` refused `props` (start/end first, then rule).
+fn component_skip_reason(props: &[Prop], tz: &Tz) -> &'static str {
+    if get(props, "DTSTART").is_none() {
+        return "missing start time (DTSTART)";
+    }
+    if let Some(reason) = base_skip_reason(props, tz) {
+        return reason;
+    }
+    occurrence_skip_reason(props, tz)
+}
+
+/// Why `occurrence_starts` refused `props`, given a parsed base.
+fn occurrence_skip_reason(props: &[Prop], tz: &Tz) -> &'static str {
+    if get(props, "EXRULE").is_some() {
+        return "unsupported recurrence rule (EXRULE)";
+    }
+    if props.iter().filter(|p| p.name == "RRULE").count() > 1 {
+        return "unsupported recurrence rule (multiple RRULEs)";
+    }
+    if rdate_starts(props, tz).is_none() {
+        return "unsupported RDATE value";
+    }
+    if let Some(rrule) = get(props, "RRULE") {
+        return rrule_skip_reason(&rrule.value);
+    }
+    "unsupported recurrence rule"
+}
+
+fn rrule_skip_reason(value: &str) -> &'static str {
+    for part in value.split(';') {
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        match key.trim().to_ascii_uppercase().as_str() {
+            "BYSECOND" => return "unsupported recurrence rule part BYSECOND",
+            "BYYEARDAY" => return "unsupported recurrence rule part BYYEARDAY",
+            "BYWEEKNO" => return "unsupported recurrence rule part BYWEEKNO",
+            "FREQ"
+                if !matches!(
+                    val.trim().to_ascii_uppercase().as_str(),
+                    "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
+                ) =>
+            {
+                return "unsupported recurrence rule (FREQ)";
+            }
+            "BYDAY" | "BYMONTHDAY" | "BYMONTH" | "BYHOUR" | "BYMINUTE" | "BYSETPOS" => {}
+            other if other.starts_with("BY") => {
+                return "unsupported recurrence rule part";
+            }
+            _ => {}
+        }
+    }
+    "unsupported recurrence rule"
+}
+
+fn override_skip_reason(props: &[Prop]) -> &'static str {
+    if get(props, "DTSTART").is_some_and(is_date_only) {
+        "all-day item is not suggested"
+    } else {
+        "no usable start/end time"
+    }
 }
 
 /// One override as its own item: its written interval and summary,
@@ -591,6 +768,24 @@ struct RRule {
     byhour: Vec<u32>,
     byminute: Vec<u32>,
     bysetpos: Vec<i64>,
+    /// Week start as 0=Monday..6=Sunday, like `weekday_mon` (RFC 5545
+    /// defaults to `MO`).
+    wkst: i64,
+}
+
+/// Two-letter weekday code (`MO`..`SU`, case-insensitive) as
+/// 0=Monday..6=Sunday.
+fn weekday_code(value: &str) -> Option<i64> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "MO" => Some(0),
+        "TU" => Some(1),
+        "WE" => Some(2),
+        "TH" => Some(3),
+        "FR" => Some(4),
+        "SA" => Some(5),
+        "SU" => Some(6),
+        _ => None,
+    }
 }
 
 /// A comma-separated list of small unsigned numbers in `lo..=hi`,
@@ -622,6 +817,7 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
         byhour: Vec::new(),
         byminute: Vec::new(),
         bysetpos: Vec::new(),
+        wkst: 0,
     };
     let mut have_freq = false;
     for part in value.split(';') {
@@ -659,7 +855,7 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
                     };
                     let _ = date;
                     rule.until_instant = Some(prop_instant(&probe, zone)?);
-                } else if v.len() == 8 {
+                } else if v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()) {
                     let day = format!("{}-{}-{}", &v[0..4], &v[4..6], &v[6..8]);
                     let midday = crate::parse_anchor_day(&day, "until", zone).ok()?;
                     rule.until_day = Some(zone.day_of(midday));
@@ -674,17 +870,9 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
                     if token.len() < 2 {
                         return None;
                     }
-                    let (ord, wd) = token.split_at(token.len() - 2);
-                    let weekday = match wd.to_ascii_uppercase().as_str() {
-                        "MO" => 0,
-                        "TU" => 1,
-                        "WE" => 2,
-                        "TH" => 3,
-                        "FR" => 4,
-                        "SA" => 5,
-                        "SU" => 6,
-                        _ => return None,
-                    };
+                    let at = token.len() - 2;
+                    let (ord, wd) = token.get(..at).zip(token.get(at..))?;
+                    let weekday = weekday_code(wd)?;
                     let ordinal = if ord.is_empty() {
                         None
                     } else {
@@ -729,16 +917,13 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
                 }
                 rule.bysetpos = positions;
             }
+            "WKST" => {
+                rule.wkst = weekday_code(val)?;
+            }
             // Supported explicitly as "refused": the subset has no
             // expansion for these, so their presence vetoes the rule.
             "BYSECOND" | "BYYEARDAY" | "BYWEEKNO" => {
                 return None;
-            }
-            "WKST" => {
-                // Weekly arithmetic assumes Monday week starts.
-                if !val.trim().eq_ignore_ascii_case("MO") {
-                    return None;
-                }
             }
             other => {
                 // Unknown BY* parts may silently change the set the
@@ -1064,24 +1249,25 @@ fn expand_recurrence(rule_text: &str, started: i64, zone: &Tz, until_ms: i64) ->
         }
         Freq::Weekly => {
             let base_wd = weekday_mon(base_day);
-            let weekdays: Vec<i64> = if rule.byday.is_empty() {
+            let mut weekdays: Vec<i64> = if rule.byday.is_empty() {
                 vec![base_wd]
             } else {
-                let mut v: Vec<i64> = rule.byday.iter().map(|(_, wd)| *wd).collect();
-                v.sort_unstable();
-                v.dedup();
-                v
+                rule.byday.iter().map(|(_, wd)| *wd).collect()
             };
-            let week0 = base_day - base_wd;
+            // Order and dedup weekdays by their day offset within a
+            // WKST-starting week so each period's days ascend.
+            weekdays.sort_unstable_by_key(|wd| (wd - rule.wkst).rem_euclid(7));
+            weekdays.dedup();
+            let week0 = base_day - (base_wd - rule.wkst).rem_euclid(7);
             let mut week = 0i64;
             loop {
-                let monday = week0 + week * 7 * rule.interval;
-                if exp.beyond(monday) {
+                let period_start = week0 + week * 7 * rule.interval;
+                if exp.beyond(period_start) {
                     break;
                 }
                 let days: Vec<i64> = weekdays
                     .iter()
-                    .map(|wd| monday + wd)
+                    .map(|wd| period_start + (wd - rule.wkst).rem_euclid(7))
                     .filter(|day| day_matches_month_limits(&rule, *day))
                     .collect();
                 if !exp.period(&days) {
@@ -1181,7 +1367,8 @@ fn prop_instant(prop: &Prop, default_tz: &Tz) -> Option<i64> {
     } else {
         (time, default_tz.clone())
     };
-    if time.len() < 6 || !time[..6].chars().all(|c| c.is_ascii_digit()) {
+    let tb = time.as_bytes();
+    if tb.len() < 6 || !tb[..6].iter().all(u8::is_ascii_digit) {
         return None;
     }
     let midday = crate::parse_anchor_day(&day, "ics day", &zone).ok()?;
@@ -1412,7 +1599,8 @@ mod tests {
             "FREQ=YEARLY;COUNT=2;BYYEARDAY=32",
             "FREQ=YEARLY;COUNT=2;BYWEEKNO=3",
             "FREQ=YEARLY;BYDAY=20MO;COUNT=2",
-            "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=SU",
+            "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=XX",
+            "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=",
             "FREQ=DAILY;COUNT=2;BYEASTER=1",
             "FREQ=WEEKLY;BYDAY=XX;COUNT=2",
             "FREQ=MONTHLY;BYDAY=0MO;COUNT=2",
@@ -1615,6 +1803,425 @@ mod tests {
         );
     }
 
+    /// One calendar holding several weekly/other-RRULE events so a
+    /// test can compare expansions side by side.
+    fn calendar_of_rrules(events: &[(&str, &str, &str)]) -> String {
+        let mut text = String::from("BEGIN:VCALENDAR\n");
+        for (uid, dtstart_prop, rrule) in events {
+            text.push_str(&format!(
+                "BEGIN:VEVENT\nUID:{uid}\nSUMMARY:W\n{dtstart_prop}\nDURATION:PT1H\nRRULE:{rrule}\nEND:VEVENT\n"
+            ));
+        }
+        text.push_str("END:VCALENDAR\n");
+        text
+    }
+
+    #[test]
+    fn weekly_wkst_su_interval_one_matches_default_and_mo() {
+        // Wed 2026-01-07 10:00Z; INTERVAL=1 weekly sets do not depend
+        // on where the week starts (RFC 5545 §3.3.10).
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "byday-default",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=9",
+            ),
+            (
+                "byday-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=9;WKST=MO",
+            ),
+            (
+                "byday-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=9;WKST=SU",
+            ),
+            (
+                "plain-default",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;COUNT=4",
+            ),
+            (
+                "plain-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;COUNT=4;WKST=MO",
+            ),
+            (
+                "plain-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=1;COUNT=4;WKST=SU",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Jan 7, 9, 12, 14, 16, 19, 21, 23, 26.
+        let byday_expected: Vec<i64> = [0, 2, 5, 7, 9, 12, 14, 16, 19]
+            .iter()
+            .map(|d| jan7 + d * DAY)
+            .collect();
+        for uid in ["byday-default", "byday-mo", "byday-su"] {
+            assert_eq!(starts_of(&out, uid), byday_expected, "{uid}");
+        }
+        // Default BYDAY is DTSTART's weekday (Wednesday): Jan 7, 14, 21, 28.
+        let plain_expected = vec![jan7, jan7 + 7 * DAY, jan7 + 14 * DAY, jan7 + 21 * DAY];
+        for uid in ["plain-default", "plain-mo", "plain-su"] {
+            assert_eq!(starts_of(&out, uid), plain_expected, "{uid}");
+        }
+    }
+
+    #[test]
+    fn wkst_codes_parse_and_expand_case_insensitively() {
+        let zone = Tz::utc();
+        assert_eq!(parse_rrule("FREQ=WEEKLY", &zone).unwrap().wkst, 0);
+        for (code, want) in [
+            ("su", 6),
+            ("mo", 0),
+            ("Tu", 1),
+            ("wE", 2),
+            ("th", 3),
+            ("Fr", 4),
+            ("sA", 5),
+            ("SU", 6),
+            ("MO", 0),
+            ("TU", 1),
+            ("WE", 2),
+            ("TH", 3),
+            ("FR", 4),
+            ("SA", 5),
+        ] {
+            let rule = parse_rrule(&format!("FREQ=WEEKLY;WKST={code}"), &zone)
+                .unwrap_or_else(|| panic!("WKST={code} should parse"));
+            assert_eq!(rule.wkst, want, "WKST={code}");
+        }
+
+        // All seven codes in mixed case expand identically to their
+        // uppercase spelling, and MO expands like an absent WKST.
+        let jan7 = ANCHOR + 2 * DAY;
+        let codes = [
+            ("mo", "MO", vec![2, 4, 12, 16, 18, 26]),
+            ("Tu", "TU", vec![2, 4, 5, 16, 18, 19]),
+            ("wE", "WE", vec![2, 4, 5, 16, 18, 19]),
+            ("th", "TH", vec![9, 11, 12, 23, 25, 26]),
+            ("Fr", "FR", vec![9, 11, 12, 23, 25, 26]),
+            ("sA", "SA", vec![2, 11, 12, 16, 25, 26]),
+            ("su", "SU", vec![2, 11, 12, 16, 25, 26]),
+        ];
+        let mut events = vec![(
+            "default".to_string(),
+            "DTSTART:20260107T100000Z".to_string(),
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO,FR;COUNT=6".to_string(),
+        )];
+        for (mixed, upper, _) in &codes {
+            for spelling in [*mixed, *upper] {
+                events.push((
+                    format!("wkst-{spelling}"),
+                    "DTSTART:20260107T100000Z".to_string(),
+                    format!("FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO,FR;COUNT=6;WKST={spelling}"),
+                ));
+            }
+        }
+        let refs: Vec<_> = events
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let out = parse_ics(&calendar_of_rrules(&refs), &zone).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        assert_eq!(starts_of(&out, "wkst-mo"), starts_of(&out, "default"));
+        for (mixed, upper, offsets) in &codes {
+            let expected: Vec<i64> = offsets.iter().map(|d| jan7 + d * DAY).collect();
+            assert_eq!(
+                starts_of(&out, &format!("wkst-{mixed}")),
+                expected,
+                "{mixed}"
+            );
+            assert_eq!(
+                starts_of(&out, &format!("wkst-{upper}")),
+                expected,
+                "{upper}"
+            );
+        }
+    }
+
+    #[test]
+    fn wkst_is_accepted_and_ignored_outside_weekly() {
+        // RFC 5545 limits WKST to WEEKLY (and YEARLY+BYWEEKNO, which is
+        // refused): other frequencies accept it and ignore it.
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "d-none",
+                "DTSTART:20260107T100000Z",
+                "FREQ=DAILY;INTERVAL=2;COUNT=5",
+            ),
+            (
+                "d-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=DAILY;INTERVAL=2;COUNT=5;WKST=SU",
+            ),
+            (
+                "d-tu",
+                "DTSTART:20260107T100000Z",
+                "FREQ=DAILY;INTERVAL=2;COUNT=5;WKST=tu",
+            ),
+            ("m-none", "DTSTART:20260107T100000Z", "FREQ=MONTHLY;COUNT=3"),
+            (
+                "m-sa",
+                "DTSTART:20260107T100000Z",
+                "FREQ=MONTHLY;COUNT=3;WKST=SA",
+            ),
+            ("y-none", "DTSTART:20260107T100000Z", "FREQ=YEARLY;COUNT=2"),
+            (
+                "y-we",
+                "DTSTART:20260107T100000Z",
+                "FREQ=YEARLY;COUNT=2;WKST=WE",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        let daily: Vec<i64> = [0, 2, 4, 6, 8].iter().map(|d| jan7 + d * DAY).collect();
+        assert_eq!(starts_of(&out, "d-none"), daily);
+        assert_eq!(starts_of(&out, "d-su"), daily);
+        assert_eq!(starts_of(&out, "d-tu"), daily);
+        let monthly = vec![jan7, jan7 + 31 * DAY, jan7 + 59 * DAY];
+        assert_eq!(starts_of(&out, "m-none"), monthly);
+        assert_eq!(starts_of(&out, "m-sa"), monthly);
+        let yearly = vec![jan7, jan7 + 365 * DAY];
+        assert_eq!(starts_of(&out, "y-none"), yearly);
+        assert_eq!(starts_of(&out, "y-we"), yearly);
+    }
+
+    #[test]
+    fn weekly_wkst_changes_multiweek_grouping() {
+        // DTSTART Wed 2026-01-07, INTERVAL=2, BYDAY=SU,MO:
+        // - WKST=MO weeks open Mon Jan 5, Mon Jan 19, ...; week 0's
+        //   Sunday Jan 11 is after DTSTART and counts.
+        // - WKST=SU weeks open Sun Jan 4, Sun Jan 18, ...; week 0's
+        //   Sunday Jan 4 precedes DTSTART and drops out, so the first
+        //   Sunday lands in week 1 (Jan 18).
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "mo-su-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;COUNT=6;WKST=MO",
+            ),
+            (
+                "su-su-mo",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;COUNT=6;WKST=SU",
+            ),
+            (
+                "mo-only-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;COUNT=5;WKST=MO",
+            ),
+            (
+                "su-only-su",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;COUNT=5;WKST=SU",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Jan 11, Jan 19, Jan 25, Feb 2, Feb 8, Feb 16.
+        assert_eq!(
+            starts_of(&out, "mo-su-mo"),
+            [4, 12, 18, 26, 32, 40]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Jan 18, Jan 19, Feb 1, Feb 2, Feb 15, Feb 16.
+        assert_eq!(
+            starts_of(&out, "su-su-mo"),
+            [11, 12, 25, 26, 39, 40]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Jan 11, Jan 25, Feb 8, Feb 22, Mar 8 vs Jan 18, Feb 1, Feb 15, Mar 1, Mar 15.
+        assert_eq!(
+            starts_of(&out, "mo-only-su"),
+            [4, 18, 32, 46, 60]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            starts_of(&out, "su-only-su"),
+            [11, 25, 39, 53, 67]
+                .iter()
+                .map(|d| jan7 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+
+        // RFC 5545 §3.3.10's own worked example: Tue 1997-08-05 09:00
+        // New York, INTERVAL=2, BYDAY=TU,SU, COUNT=4.
+        let rfc = calendar_of_rrules(&[
+            (
+                "rfc-mo",
+                "DTSTART;TZID=America/New_York:19970805T090000",
+                "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO",
+            ),
+            (
+                "rfc-su",
+                "DTSTART;TZID=America/New_York:19970805T090000",
+                "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU",
+            ),
+        ]);
+        let out = parse_ics(&rfc, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // 1997-08-05 09:00 EDT = 13:00Z; all four dates stay in EDT.
+        let t0 = 870_786_000_000;
+        assert_eq!(
+            starts_of(&out, "rfc-mo"),
+            vec![t0, t0 + 5 * DAY, t0 + 14 * DAY, t0 + 19 * DAY],
+            "RFC 5545 example with WKST=MO: Aug 5, 10, 19, 24"
+        );
+        assert_eq!(
+            starts_of(&out, "rfc-su"),
+            vec![t0, t0 + 12 * DAY, t0 + 14 * DAY, t0 + 26 * DAY],
+            "RFC 5545 example with WKST=SU: Aug 5, 17, 19, 31"
+        );
+    }
+
+    #[test]
+    fn weekly_wkst_changes_bysetpos_week_order() {
+        // DTSTART Sun 2026-01-04 with BYDAY=SU,MO,FR: SU/FR order around
+        // MO flips with WKST. (In BYDAY=FR,SA,MO both week orders put MO
+        // first and SA last, so that set cannot distinguish WKSTs.)
+        let jan4 = ANCHOR - DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "su-first",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=SU;BYDAY=SU,MO,FR;BYSETPOS=1;COUNT=4",
+            ),
+            (
+                "mo-first",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=MO;BYDAY=SU,MO,FR;BYSETPOS=1;COUNT=4",
+            ),
+            (
+                "su-last",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=SU;BYDAY=SU,MO,FR;BYSETPOS=-1;COUNT=4",
+            ),
+            (
+                "mo-last",
+                "DTSTART:20260104T100000Z",
+                "FREQ=WEEKLY;WKST=MO;BYDAY=SU,MO,FR;BYSETPOS=-1;COUNT=4",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Sunday-start week order SU,MO,FR: first is SU (Jan 4, 11, 18, 25).
+        assert_eq!(
+            starts_of(&out, "su-first"),
+            [0, 7, 14, 21]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Monday-start week order MO,FR,SU: first is MO (Jan 4 in week 0
+        // after Dec 29 is dropped, then Jan 5, 12, 19).
+        assert_eq!(
+            starts_of(&out, "mo-first"),
+            [0, 1, 8, 15]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        // Last of SU,MO,FR is FR (Jan 9, 16, 23, 30); last of MO,FR,SU is SU.
+        assert_eq!(
+            starts_of(&out, "su-last"),
+            [5, 12, 19, 26]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            starts_of(&out, "mo-last"),
+            [0, 7, 14, 21]
+                .iter()
+                .map(|d| jan4 + d * DAY)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wkst_invalid_codes_refuse_and_count_as_skipped() {
+        let jan7 = ANCHOR + 2 * DAY;
+        let text = calendar_of_rrules(&[
+            (
+                "good",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;WKST=SU;COUNT=2",
+            ),
+            (
+                "bad-xx",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=XX",
+            ),
+            (
+                "bad-empty",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=",
+            ),
+            (
+                "bad-long",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=MOO",
+            ),
+            (
+                "bad-ordinal",
+                "DTSTART:20260107T100000Z",
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=2;WKST=1MO",
+            ),
+        ]);
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 4, "{out:?}");
+        assert!(out.items.iter().all(|i| i.uid == "good"), "{out:?}");
+        assert_eq!(starts_of(&out, "good"), vec![jan7, jan7 + 7 * DAY]);
+    }
+
+    #[test]
+    fn weekly_wkst_su_wall_clock_survives_dst() {
+        // Rome springs forward on Sunday 2026-03-29: a weekly WKST=SU
+        // BYDAY=SU 10:00 event lands on that Sunday and keeps 10:00 local.
+        let rome = Tz::parse("Europe/Rome").unwrap();
+        let text = calendar_of_rrules(&[(
+            "dst-su",
+            "DTSTART;TZID=Europe/Rome:20260322T100000",
+            "FREQ=WEEKLY;WKST=SU;BYDAY=SU;COUNT=4",
+        )]);
+        let out = parse_ics(&text, &rome).unwrap();
+        assert_eq!(out.skipped, 0, "{out:?}");
+        // Expected 10:00 local Rome instants in UTC ms (CET = UTC+1
+        // until Mar 29, CEST = UTC+2 from Mar 29).
+        let expected_utc_ms = [
+            1_774_170_000_000,
+            1_774_771_200_000,
+            1_775_376_000_000,
+            1_775_980_800_000,
+        ];
+        let expected_days = [(2026, 3, 22), (2026, 3, 29), (2026, 4, 5), (2026, 4, 12)];
+        assert_eq!(out.items.len(), expected_days.len(), "{out:?}");
+        let starts = starts_of(&out, "dst-su");
+        assert_eq!(starts, expected_utc_ms, "{out:?}");
+        for (i, (want_date, instant)) in expected_days.iter().zip(&starts).enumerate() {
+            let day = rome.day_of(*instant);
+            assert_eq!(&crate::ymd_of(day), want_date);
+            assert_eq!(weekday_mon(day), 6, "expected a Sunday");
+            assert_eq!(*instant, wall_instant(&rome, day, 10 * HOUR));
+            if i > 0 {
+                let expected_step = if i == 1 { 7 * DAY - HOUR } else { 7 * DAY };
+                assert_eq!(starts[i] - starts[i - 1], expected_step);
+            }
+        }
+    }
+
     #[test]
     fn byhour_wall_clock_survives_dst() {
         // Daily 09:00 and 17:00 in Rome across the 2026-03-29 spring
@@ -1673,5 +2280,470 @@ mod tests {
         assert_eq!(parse_duration_ms("P1Y"), None);
         assert_eq!(parse_duration_ms("PT"), None);
         assert_eq!(parse_duration_ms("P2W"), Some(14 * 86_400_000));
+    }
+
+    #[test]
+    fn skip_reasons_name_the_item_and_the_cause() {
+        let text = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\nUID:good-1\nSUMMARY:Good event\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:allday\nSUMMARY:Holiday\nDTSTART;VALUE=DATE:20260106\nDTEND;VALUE=DATE:20260107\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nSUMMARY:Orphan meeting\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:uid-only@x\nSUMMARY:\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u6\nSUMMARY:Yearly sync\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=YEARLY;BYWEEKNO=20\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u7\nSUMMARY:Seconds\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=DAILY;BYSECOND=1\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u8\nSUMMARY:Hourly\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=HOURLY\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u9\nSUMMARY:Old rule\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=DAILY;COUNT=2\nEXRULE:FREQ=WEEKLY\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u10\nSUMMARY:No end\nDTSTART:20260105T100000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u11\nSUMMARY:Backwards\nDTSTART:20260105T110000Z\nDTEND:20260105T100000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u12\nSUMMARY:Zone missing\nDTSTART;TZID=No/Such:20260105T100000\nDTEND:20260105T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:u13\nSUMMARY:Date rdate\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRDATE;VALUE=DATE:20260106\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:series\nSUMMARY:Weekly team\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=2\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:series\nSUMMARY:Broken override\nRECURRENCE-ID:not-a-date\nDTSTART:20260106T100000Z\nDTEND:20260106T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:range\nSUMMARY:Range series\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:range\nSUMMARY:Range move\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260112T100000Z\nDTSTART:20260112T110000Z\nDTEND:20260112T120000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:rrseries\nSUMMARY:Rule series\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=3\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:rrseries\nSUMMARY:Rule override\nRECURRENCE-ID:20260112T100000Z\nDTSTART:20260112T110000Z\nDTEND:20260112T120000Z\nRRULE:FREQ=DAILY\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:ovfail\nSUMMARY:Master weekly\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=2\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:ovfail\nSUMMARY:Bad override\nRECURRENCE-ID:20260112T100000Z\nDTSTART:20260112T100000Z\nDTEND:20260112T090000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:brokenmaster\nSUMMARY:Broken master\nDTSTART:20260105T100000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:brokenmaster\nSUMMARY:Standalone override\nRECURRENCE-ID:20260105T100000Z\nDTSTART:20260106T100000Z\nDTEND:20260106T110000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:brokenmaster\nSUMMARY:Override without start\nRECURRENCE-ID:20260112T100000Z\nEND:VEVENT\n",
+            "END:VCALENDAR\n",
+        );
+        let out = parse_ics(text, &Tz::utc()).unwrap();
+        // Missing-UID components count first (before grouping), then groups
+        // in first-appearance order. RANGE and override-RRULE refusals add
+        // members.len() = 2 to skipped each and yield no items; the
+        // broken master's overrides still run standalone (one expands).
+        assert_eq!(out.items.len(), 5, "{out:?}");
+        assert_eq!(out.skipped, 20, "{out:?}");
+        let expected = [
+            "Orphan meeting: missing UID",
+            "untitled item: missing UID",
+            "Holiday: all-day item is not suggested",
+            "uid-only@x: missing start time (DTSTART)",
+            "Yearly sync: unsupported recurrence rule part BYWEEKNO",
+            "Seconds: unsupported recurrence rule part BYSECOND",
+            "Hourly: unsupported recurrence rule (FREQ)",
+            "Old rule: unsupported recurrence rule (EXRULE)",
+            "No end: missing end time (DTEND/DURATION/DUE)",
+            "Backwards: no usable start/end time",
+            "Zone missing: unknown timezone",
+            "Date rdate: unsupported RDATE value",
+            "Broken override: malformed RECURRENCE-ID",
+            "Range series: unsupported RANGE override",
+            "Range move: unsupported RANGE override",
+            "Rule series: unsupported recurrence rule on an override",
+            "Rule override: unsupported recurrence rule on an override",
+            "Bad override: no usable start/end time",
+            "Broken master: missing end time (DTEND/DURATION/DUE)",
+            "Override without start: missing start time (DTSTART)",
+        ];
+        assert_eq!(out.skip_reasons, expected);
+        assert!(out.skip_reasons.iter().all(|r| !r.is_empty()));
+    }
+
+    #[test]
+    fn skip_reasons_strip_control_characters_and_bound_labels() {
+        let long_summary = "A".repeat(200);
+        let (esc, nel, bel) = ('\u{1b}', '\u{85}', '\u{7}');
+        let text = format!(
+            "BEGIN:VCALENDAR\n\
+             BEGIN:VEVENT\nUID:esc\nSUMMARY:Evil{esc}[31m Red{nel}Title\tX\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:uid{bel}-ctrl\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             BEGIN:VEVENT\nSUMMARY:{bel}{esc}\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:long\nSUMMARY:{long_summary}\nDTSTART;VALUE=DATE:20260106\nEND:VEVENT\n\
+             END:VCALENDAR\n"
+        );
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 4);
+        assert_eq!(out.skip_reasons.len(), 4);
+        // The UID-less component skips during grouping, before any group runs.
+        assert_eq!(out.skip_reasons[0], "untitled item: missing UID");
+        assert_eq!(
+            out.skip_reasons[1],
+            "Evil [31m Red Title X: all-day item is not suggested"
+        );
+        assert_eq!(
+            out.skip_reasons[2],
+            "uid -ctrl: all-day item is not suggested"
+        );
+        let expected_long = format!("{}…: all-day item is not suggested", "A".repeat(80));
+        assert_eq!(out.skip_reasons[3], expected_long);
+        for reason in &out.skip_reasons {
+            assert!(!reason.is_empty());
+            assert!(
+                !reason.chars().any(char::is_control),
+                "control char in {reason:?}"
+            );
+            assert!(
+                !reason.contains("  "),
+                "uncollapsed whitespace in {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_reasons_respect_cap_while_skipped_stays_exact() {
+        let mut text = String::from("BEGIN:VCALENDAR\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "BEGIN:VEVENT\nSUMMARY:No UID {i}\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nEND:VEVENT\n"
+            ));
+        }
+        text.push_str("END:VCALENDAR\n");
+        let out = parse_ics(&text, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 100);
+        assert_eq!(out.skip_reasons.len(), MAX_SKIP_REASONS);
+        assert!(out.skip_reasons[0].starts_with("No UID 0: missing UID"));
+
+        // One refused series of 30 components adds all 30 to skipped
+        // (members.len()) but never pushes more than MAX_SKIP_REASONS.
+        let mut series = String::from("BEGIN:VCALENDAR\n");
+        series.push_str("BEGIN:VEVENT\nUID:s\nSUMMARY:Master\nDTSTART:20260105T100000Z\nDTEND:20260105T110000Z\nRRULE:FREQ=WEEKLY;COUNT=10\nEND:VEVENT\n");
+        for i in 0..29 {
+            let day = 12 + (i % 10);
+            series.push_str(&format!(
+                "BEGIN:VEVENT\nUID:s\nSUMMARY:Move {i}\nRECURRENCE-ID;RANGE=THISANDFUTURE:202601{day:02}T100000Z\nDTSTART:202601{day:02}T110000Z\nEND:VEVENT\n"
+            ));
+        }
+        series.push_str("END:VCALENDAR\n");
+        let out = parse_ics(&series, &Tz::utc()).unwrap();
+        assert_eq!(out.items.len(), 0);
+        assert_eq!(out.skipped, 30);
+        assert_eq!(out.skip_reasons.len(), MAX_SKIP_REASONS);
+        assert!(
+            out.skip_reasons
+                .iter()
+                .all(|r| r.ends_with(": unsupported RANGE override"))
+        );
+
+        // Partial capacity left over from earlier skips also stays bounded.
+        let mut mixed = String::from("BEGIN:VCALENDAR\n");
+        for i in 0..18 {
+            mixed.push_str(&format!("BEGIN:VEVENT\nSUMMARY:Early {i}\nEND:VEVENT\n"));
+        }
+        mixed.push_str(&series.replacen("BEGIN:VCALENDAR\n", "", 1));
+        let out = parse_ics(&mixed, &Tz::utc()).unwrap();
+        assert_eq!(out.skipped, 48);
+        assert_eq!(out.skip_reasons.len(), MAX_SKIP_REASONS);
+    }
+
+    const JAN1_UTC: i64 = 1_767_225_600_000;
+    const WIN_UNTIL: i64 = 1_798_848_000_000;
+    const GOOD_EVENT: &str = "BEGIN:VEVENT\r\nUID:ok\r\nSUMMARY:Good event\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nEND:VEVENT";
+
+    /// Run both public entry points and require `Ok` from each. Every
+    /// assertion caller makes must hold for both outputs, so test items
+    /// carry explicit `Z` instants inside [JAN1_UTC, WIN_UNTIL).
+    fn parse_both_entry_points(text: &str) -> [IcsParse; 2] {
+        let direct = parse_ics(text, &Tz::utc()).expect("valid VCALENDAR header");
+        let rome = Tz::parse("Europe/Rome").unwrap();
+        let windowed =
+            parse_ics_in_window(text, &rome, JAN1_UTC, WIN_UNTIL).expect("valid VCALENDAR header");
+        [direct, windowed]
+    }
+
+    fn cal_with(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{body}\r\nEND:VCALENDAR\r\n")
+    }
+
+    #[test]
+    fn dtstart_utf8_time_panic_reproducer_skips_item() {
+        let bad_starts = [
+            // Exact Bug 1 reproducer, with and without DTEND.
+            ("DTSTART:20260101T1234€", "DTEND:20260101T110000Z\r\n"),
+            ("DTSTART:20260101T1234€", ""),
+            // TZID parameter and trailing Z suffix (stripped before the time guard).
+            (
+                "DTSTART;TZID=Europe/Rome:20260101T1234€",
+                "DTEND:20260101T110000Z\r\n",
+            ),
+            ("DTSTART:20260101T1234€Z", "DTEND:20260101T110000Z\r\n"),
+        ];
+        for (dtstart, dtend) in bad_starts {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:bad\r\nSUMMARY:Bad start\r\n{dtstart}\r\n{dtend}END:VEVENT\r\n{GOOD_EVENT}"
+            ));
+            for out in parse_both_entry_points(&text) {
+                assert_eq!(out.items.len(), 1, "{dtstart} / {dtend}: {out:?}");
+                assert_eq!(out.items[0].uid, "ok");
+                assert_eq!(out.items[0].started_at, JAN1_UTC + 10 * HOUR);
+                assert_eq!(out.items[0].ended_at, JAN1_UTC + 11 * HOUR);
+                assert_eq!(out.skipped, 1, "{dtstart} / {dtend}");
+                assert_eq!(out.skip_reasons.len(), 1);
+                assert!(!out.skip_reasons[0].is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn other_datetime_props_utf8_time_never_panics_and_follow_doc() {
+        // Unparseable DTEND, DUE, or RDATE refuse their component once.
+        for bad_lines in [
+            "DTSTART:20260101T100000Z\r\nDTEND:20260101T1234€",
+            "DTSTART:20260101T100000Z\r\nRDATE:20260101T1234€",
+            "DTSTART:20260101T100000Z\r\nRDATE:20260102T100000Z,20260101T1234€",
+        ] {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:bad\r\n{bad_lines}\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+            ));
+            for out in parse_both_entry_points(&text) {
+                assert_eq!(out.items.len(), 1, "{bad_lines}: {out:?}");
+                assert_eq!(out.items[0].uid, "ok");
+                assert_eq!(out.skipped, 1, "{bad_lines}");
+                assert_eq!(out.skip_reasons.len(), 1);
+                assert!(!out.skip_reasons[0].is_empty());
+            }
+        }
+
+        // DUE on a VTODO.
+        let todo = cal_with(&format!(
+            "BEGIN:VTODO\r\nUID:bad-due\r\nDTSTART:20260101T100000Z\r\nDUE:20260101T1234€\r\nEND:VTODO\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&todo) {
+            assert_eq!(out.items.len(), 1, "{out:?}");
+            assert_eq!(out.items[0].uid, "ok");
+            assert_eq!(out.skipped, 1);
+            assert_eq!(out.skip_reasons.len(), 1);
+            assert!(!out.skip_reasons[0].is_empty());
+        }
+
+        // EXDATE ignores unparseable values per the conformance matrix: a lone
+        // bad value excludes nothing; alongside a valid value only the valid
+        // instant is excluded, and the emptied series is not "skipped".
+        let ex_only = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:ex-only\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nEXDATE:20260101T1234€\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&ex_only) {
+            assert_eq!(out.items.len(), 2, "{out:?}");
+            assert_eq!(out.items[0].uid, "ex-only");
+            assert_eq!(out.items[1].uid, "ok");
+            assert_eq!(out.skipped, 0);
+            assert!(out.skip_reasons.is_empty());
+        }
+        let ex_mix = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:ex-mix\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nEXDATE:20260101T100000Z,20260101T1234€\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&ex_mix) {
+            assert_eq!(out.items.len(), 1, "{out:?}");
+            assert_eq!(out.items[0].uid, "ok");
+            assert_eq!(out.skipped, 0);
+            assert!(out.skip_reasons.is_empty());
+        }
+
+        // Malformed RECURRENCE-ID on an override skips that override once,
+        // while the master's series still expands alongside the valid event.
+        let series = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:rid-series\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:rid-series\r\nRECURRENCE-ID:20260101T1234€\r\nDTSTART:20260102T100000Z\r\nDTEND:20260102T110000Z\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&series) {
+            assert_eq!(out.items.len(), 4, "{out:?}");
+            assert_eq!(out.skipped, 1, "{out:?}");
+            assert_eq!(out.skip_reasons.len(), 1);
+            assert!(!out.skip_reasons[0].is_empty());
+            let mut series_starts: Vec<i64> = out
+                .items
+                .iter()
+                .filter(|i| i.uid == "rid-series")
+                .map(|i| {
+                    assert_eq!(i.ended_at - i.started_at, HOUR);
+                    i.started_at
+                })
+                .collect();
+            series_starts.sort_unstable();
+            assert_eq!(
+                series_starts,
+                vec![
+                    JAN1_UTC + 10 * HOUR,
+                    JAN1_UTC + 34 * HOUR,
+                    JAN1_UTC + 58 * HOUR,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn until_non_ascii_utf8_never_panics_and_skips_rule() {
+        let eight_byte_untils = [
+            "éabcdef", // é at bytes 0..2
+            "abcédef", // é at bytes 3..5
+            "abcdéef", // é at bytes 4..6
+            "abcdeéf", // exact Bug 2 reproducer, é at bytes 5..7
+            "abcdefé", // é at bytes 6..8
+            "abc€de",  // € at bytes 3..6
+            "abcde€",  // € at bytes 5..8
+        ];
+        for v in eight_byte_untils {
+            assert_eq!(v.len(), 8, "{v:?} must be 8 bytes to enter the DATE branch");
+        }
+        let rules: Vec<String> = eight_byte_untils
+            .iter()
+            .map(|u| format!("FREQ=DAILY;UNTIL={u}"))
+            .chain(
+                [
+                    "FREQ=DAILY;UNTIL=20260101T1234€Z",
+                    "FREQ=DAILY;UNTIL=20260101T1234€",
+                    "FREQ=DAILY;UNTIL=20260101Té23456",
+                    "FREQ=DAILY;UNTIL=T123456€",
+                ]
+                .into_iter()
+                .map(str::to_string),
+            )
+            .collect();
+        for rule in &rules {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:bad-until\r\nSUMMARY:Bad until\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:{rule}\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+            ));
+            for out in parse_both_entry_points(&text) {
+                assert_eq!(out.items.len(), 1, "{rule}: {out:?}");
+                assert_eq!(out.items[0].uid, "ok");
+                assert_eq!(out.items[0].started_at, JAN1_UTC + 10 * HOUR);
+                assert_eq!(out.items[0].ended_at, JAN1_UTC + 11 * HOUR);
+                assert_eq!(out.skipped, 1, "{rule}");
+                assert!(!out.skip_reasons.is_empty(), "{rule}");
+            }
+        }
+
+        // Valid DATE and DATE-TIME UNTIL values keep working unchanged.
+        for (until, expected_starts) in [
+            (
+                "20260103",
+                vec![
+                    JAN1_UTC + 10 * HOUR,
+                    JAN1_UTC + 34 * HOUR,
+                    JAN1_UTC + 58 * HOUR,
+                ],
+            ),
+            ("20260101T123456Z", vec![JAN1_UTC + 10 * HOUR]),
+        ] {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:valid-until\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;UNTIL={until}\r\nEND:VEVENT"
+            ));
+            for out in parse_both_entry_points(&text) {
+                let starts: Vec<i64> = out.items.iter().map(|i| i.started_at).collect();
+                assert_eq!(starts, expected_starts, "UNTIL={until}");
+                assert_eq!(out.skipped, 0, "UNTIL={until}");
+                assert!(out.skip_reasons.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn multibyte_insertion_sweep_never_panics() {
+        let inserts = ["é", "€", "🚀", "e\u{301}", "\u{202e}", "\u{0}", "\u{85}"];
+        let boundaries = |base: &str| -> Vec<usize> {
+            base.char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(base.len()))
+                .collect()
+        };
+        let insert_at =
+            |base: &str, idx: usize, ins: &str| format!("{}{}{}", &base[..idx], ins, &base[idx..]);
+
+        let mut calendars: Vec<String> = Vec::new();
+
+        // DATE-TIME templates through every prop_instant property.
+        for base in ["20260101T123456", "20260101T123456Z"] {
+            for idx in boundaries(base) {
+                for ins in inserts {
+                    let value = insert_at(base, idx, ins);
+                    for prop_name in [
+                        "DTSTART",
+                        "DTSTART;TZID=Europe/Rome",
+                        "DTEND",
+                        "DUE",
+                        "RDATE",
+                        "EXDATE",
+                    ] {
+                        let line = format!("{prop_name}:{value}");
+                        let component = if prop_name == "DUE" {
+                            format!(
+                                "BEGIN:VTODO\r\nUID:s\r\nDTSTART:20260101T100000Z\r\n{line}\r\nEND:VTODO"
+                            )
+                        } else if prop_name.starts_with("DTSTART") {
+                            format!(
+                                "BEGIN:VEVENT\r\nUID:s\r\n{line}\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT"
+                            )
+                        } else {
+                            format!(
+                                "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\n{line}\r\nEND:VEVENT"
+                            )
+                        };
+                        calendars.push(cal_with(&component));
+                    }
+                    calendars.push(cal_with(&format!(
+                        "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n\
+                         BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:{value}\r\nDTSTART:20260102T100000Z\r\nDTEND:20260102T110000Z\r\nEND:VEVENT"
+                    )));
+                }
+            }
+        }
+
+        // Date-only base: non-T UNTIL, VALUE=DATE DTSTART, bare date DTSTART.
+        for idx in boundaries("20260101") {
+            for ins in inserts {
+                let value = insert_at("20260101", idx, ins);
+                calendars.push(cal_with(&format!(
+                    "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;UNTIL={value}\r\nEND:VEVENT"
+                )));
+                calendars.push(cal_with(&format!(
+                    "BEGIN:VEVENT\r\nUID:s\r\nDTSTART;VALUE=DATE:{value}\r\nDTEND:20260101T110000Z\r\nEND:VEVENT"
+                )));
+                calendars.push(cal_with(&format!(
+                    "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:{value}\r\nDTEND:20260101T110000Z\r\nEND:VEVENT"
+                )));
+            }
+        }
+
+        // UNTIL date-time values.
+        for base in ["20260101T123456", "20260101T123456Z"] {
+            for idx in boundaries(base) {
+                for ins in inserts {
+                    let value = insert_at(base, idx, ins);
+                    calendars.push(cal_with(&format!(
+                        "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;UNTIL={value}\r\nEND:VEVENT"
+                    )));
+                }
+            }
+        }
+
+        // Whole RRULE text (tokenization, keys, numbers, BYDAY, WKST).
+        for rule_base in [
+            "FREQ=DAILY;INTERVAL=10",
+            "FREQ=WEEKLY;BYDAY=MO,WE;INTERVAL=10",
+            "FREQ=WEEKLY;BYDAY=MO;WKST=SU;COUNT=5",
+        ] {
+            for idx in boundaries(rule_base) {
+                for ins in inserts {
+                    let rule = insert_at(rule_base, idx, ins);
+                    calendars.push(cal_with(&format!(
+                        "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:{rule}\r\nEND:VEVENT"
+                    )));
+                }
+            }
+        }
+
+        let utc = Tz::utc();
+        let rome = Tz::parse("Europe/Rome").unwrap();
+        let mut parse_calls = 0usize;
+        for cal in &calendars {
+            let a = parse_ics(cal, &utc).expect("has VCALENDAR header");
+            let b =
+                parse_ics_in_window(cal, &rome, JAN1_UTC, WIN_UNTIL).expect("has VCALENDAR header");
+            parse_calls += 2;
+            for out in [&a, &b] {
+                assert!(out.skip_reasons.len() <= MAX_SKIP_REASONS, "{out:?}");
+                assert!(out.skip_reasons.len() <= out.skipped, "{out:?}");
+                for item in &out.items {
+                    assert!(item.ended_at > item.started_at, "{item:?} from {cal:?}");
+                }
+            }
+        }
+        assert!(calendars.len() > 2000, "{}", calendars.len());
+        assert_eq!(parse_calls, calendars.len() * 2);
     }
 }

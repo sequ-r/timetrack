@@ -275,7 +275,17 @@ pub(super) fn spawn_service_thread() -> (Receiver<Snapshot>, Receiver<Msg>, Send
                         }
                     }
                     Ok(Action::RefreshSources { id }) => {
-                        report(&tx, client.refresh_source(id.as_deref()).map(|_| ()));
+                        match client.refresh_source(id.as_deref()) {
+                            Ok(view) => {
+                                // Pops the reserved slot first, then sets
+                                // the summary: both fold in one drain(), so
+                                // only the summary reaches the footer (#211).
+                                let _ = tx.send(Msg::ActionOk);
+                                let _ =
+                                    tx.send(Msg::Status(super::outcomes::refresh_summary(&view)));
+                            }
+                            Err(e) => report(&tx, Err(e)),
+                        }
                     }
                     Ok(Action::ConfirmSuggestion(id)) => {
                         report(&tx, client.confirm_suggestion(&id, None).map(|_| ()));
