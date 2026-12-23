@@ -595,7 +595,7 @@ fn interval_end(props: &[Prop], tz: &Tz, started: i64) -> Option<i64> {
     match get(props, "DTEND") {
         Some(p) => prop_instant(p, tz),
         None => match get(props, "DURATION") {
-            Some(p) => Some(started + parse_duration_ms(&p.value)?),
+            Some(p) => started.checked_add(parse_duration_ms(&p.value)?),
             None => prop_instant(get(props, "DUE")?, tz),
         },
     }
@@ -1079,7 +1079,7 @@ impl Expander<'_> {
     /// whose filters select nothing, which would otherwise never
     /// reach a terminator.
     fn beyond(&self, first_day: i64) -> bool {
-        if self.rule.until_day.is_some_and(|d| first_day > d) {
+        if first_day > crate::MAX_DAY || self.rule.until_day.is_some_and(|d| first_day > d) {
             return true;
         }
         let opens = self.zone.day_start(first_day);
@@ -1226,6 +1226,8 @@ fn expand_recurrence(rule_text: &str, started: i64, zone: &Tz, until_ms: i64) ->
         candidates: 0,
     };
 
+    let max_year = crate::ymd_of(crate::MAX_DAY).0;
+
     match rule.freq {
         Freq::Daily => {
             let mut day = base_day;
@@ -1240,7 +1242,10 @@ fn expand_recurrence(rule_text: &str, started: i64, zone: &Tz, until_ms: i64) ->
                 {
                     break;
                 }
-                day += rule.interval;
+                let Some(next) = day.checked_add(rule.interval) else {
+                    break;
+                };
+                day = next;
                 periods += 1;
                 if periods > MAX_PERIODS {
                     break;
@@ -1260,14 +1265,17 @@ fn expand_recurrence(rule_text: &str, started: i64, zone: &Tz, until_ms: i64) ->
             weekdays.dedup();
             let week0 = base_day - (base_wd - rule.wkst).rem_euclid(7);
             let mut week = 0i64;
-            loop {
-                let period_start = week0 + week * 7 * rule.interval;
+            while let Some(period_start) = week
+                .checked_mul(7)
+                .and_then(|w| w.checked_mul(rule.interval))
+                .and_then(|off| week0.checked_add(off))
+            {
                 if exp.beyond(period_start) {
                     break;
                 }
                 let days: Vec<i64> = weekdays
                     .iter()
-                    .map(|wd| period_start + (wd - rule.wkst).rem_euclid(7))
+                    .map(|wd| period_start.saturating_add((wd - rule.wkst).rem_euclid(7)))
                     .filter(|day| day_matches_month_limits(&rule, *day))
                     .collect();
                 if !exp.period(&days) {
@@ -1283,9 +1291,14 @@ fn expand_recurrence(rule_text: &str, started: i64, zone: &Tz, until_ms: i64) ->
             let (base_y, base_m, _) = crate::ymd_of(base_day);
             let base_month_idx = base_y * 12 + (base_m as i64 - 1);
             let mut step = 0i64;
-            loop {
-                let idx = base_month_idx + step * rule.interval;
+            while let Some(idx) = step
+                .checked_mul(rule.interval)
+                .and_then(|s| base_month_idx.checked_add(s))
+            {
                 let (year, month) = (idx.div_euclid(12), (idx.rem_euclid(12) + 1) as u32);
+                if year < 1 || year > max_year {
+                    break;
+                }
                 let Some(first) = first_day_of_month(year, month, zone) else {
                     break;
                 };
@@ -1322,8 +1335,13 @@ fn expand_recurrence(rule_text: &str, started: i64, zone: &Tz, until_ms: i64) ->
                 (1..=12).collect()
             };
             let mut step = 0i64;
-            loop {
-                let year = base_y + step * rule.interval;
+            while let Some(year) = step
+                .checked_mul(rule.interval)
+                .and_then(|s| base_y.checked_add(s))
+            {
+                if year < 1 || year > max_year {
+                    break;
+                }
                 let Some(first) = first_day_of_month(year, 1, zone) else {
                     break;
                 };
@@ -1397,14 +1415,14 @@ fn parse_duration_ms(value: &str) -> Option<i64> {
     };
     let mut total: i64 = 0;
     if let Some(d) = days.strip_suffix('D') {
-        total += d.parse::<i64>().ok()? * 86_400_000;
+        total = d.parse::<i64>().ok()?.checked_mul(86_400_000)?;
     } else if !days.is_empty() {
         return None;
     }
     let mut rest = times;
     for (mark, unit) in [('H', 3_600_000i64), ('M', 60_000), ('S', 1_000)] {
         if let Some(at) = rest.find(mark) {
-            total += rest[..at].parse::<i64>().ok()? * unit;
+            total = total.checked_add(rest[..at].parse::<i64>().ok()?.checked_mul(unit)?)?;
             rest = &rest[at + 1..];
         }
     }
@@ -2745,5 +2763,148 @@ mod tests {
         }
         assert!(calendars.len() > 2000, "{}", calendars.len());
         assert_eq!(parse_calls, calendars.len() * 2);
+    }
+
+    #[test]
+    fn duration_and_interval_overflows_skip_cleanly() {
+        // Omit DTEND so DURATION is the interval end read by interval_end.
+        for dur in [
+            "P200000000000D",      // days * 86_400_000 overflows i64
+            "PT200000000000000M",  // minutes * 60_000 overflows i64
+            "PT2562047788016H",    // hours * 3_600_000 overflows i64
+            "PT9223372036854776S", // seconds * 1_000 overflows i64
+            "P106751991167DT8H",   // days term fits i64, adding 8H overflows
+            "PT153722867280911M",  // duration fits i64, started + duration overflows
+            "P200000000000W",      // weeks * (7 * 86_400_000) overflows i64
+            "P-5D",                // negative durations stay refused (total <= 0)
+        ] {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:bad\r\nDTSTART:20260105T100000Z\r\nDURATION:{dur}\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+            ));
+            for out in parse_both_entry_points(&text) {
+                assert_eq!(out.items.len(), 1, "{dur}: {out:?}");
+                assert_eq!(out.items[0].uid, "ok");
+                assert_eq!(out.items[0].started_at, JAN1_UTC + 10 * HOUR);
+                assert_eq!(out.skipped, 1, "{dur}");
+                assert_eq!(out.skip_reasons.len(), 1, "{dur}");
+                assert!(out.skip_reasons.len() <= MAX_SKIP_REASONS);
+                assert!(
+                    out.skip_reasons[0].contains("no usable start/end time"),
+                    "{dur}: {out:?}"
+                );
+            }
+        }
+
+        // VTODO DURATION overflow refuses the task even without DTEND/DUE.
+        let todo = cal_with(&format!(
+            "BEGIN:VTODO\r\nUID:task-bad\r\nDTSTART:20260105T120000Z\r\nDURATION:PT153722867280911M\r\nEND:VTODO\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&todo) {
+            assert_eq!(out.items.len(), 1, "{out:?}");
+            assert_eq!(out.items[0].uid, "ok");
+            assert_eq!(out.skipped, 1);
+            assert_eq!(out.skip_reasons.len(), 1);
+        }
+
+        // Recurring master with overflowing DURATION: standalone master skips once.
+        let lone_master = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:rec-bad\r\nDTSTART:20260105T100000Z\r\nDURATION:PT153722867280911M\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&lone_master) {
+            assert_eq!(out.items.len(), 1, "{out:?}");
+            assert_eq!(out.items[0].uid, "ok");
+            assert_eq!(out.skipped, 1);
+            assert_eq!(out.skip_reasons.len(), 1);
+            assert!(out.skip_reasons.len() <= MAX_SKIP_REASONS);
+        }
+
+        // Master with an override: master skips once, override still emits alone.
+        let master_with_override = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:rec-bad\r\nDTSTART:20260105T100000Z\r\nDURATION:PT153722867280911M\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:rec-bad\r\nRECURRENCE-ID:20260106T100000Z\r\nDTSTART:20260106T100000Z\r\nDTEND:20260106T110000Z\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&master_with_override) {
+            assert_eq!(out.items.len(), 2, "{out:?}");
+            assert_eq!(out.items[0].uid, "rec-bad");
+            assert_eq!(out.items[0].started_at, JAN1_UTC + 5 * DAY + 10 * HOUR);
+            assert_eq!(out.items[1].uid, "ok");
+            assert_eq!(out.skipped, 1, "{out:?}");
+            assert_eq!(out.skip_reasons.len(), 1);
+            assert!(out.skip_reasons.len() <= MAX_SKIP_REASONS);
+        }
+    }
+
+    #[test]
+    fn huge_intervals_terminate_without_overflow_or_garbage_years() {
+        let from_ms = 1_767_225_600_000; // 2026-01-01T00:00:00Z
+        let until_ms = from_ms + 366 * DAY;
+        // Only period 0 is reachable with an unreachably large INTERVAL; its
+        // instants for DTSTART 2026-01-05T10:00Z (Monday, ANCHOR) are exact.
+        let cases: [(&str, &[i64]); 8] = [
+            ("FREQ=DAILY;INTERVAL={iv};COUNT=5", &[ANCHOR]),
+            ("FREQ=WEEKLY;INTERVAL={iv};COUNT=5", &[ANCHOR]),
+            (
+                "FREQ=WEEKLY;INTERVAL={iv};BYDAY=MO,WE,FR;COUNT=5",
+                &[ANCHOR, ANCHOR + 2 * DAY, ANCHOR + 4 * DAY],
+            ),
+            (
+                "FREQ=WEEKLY;INTERVAL={iv};WKST=SU;BYDAY=MO,WE,FR;COUNT=5",
+                &[ANCHOR, ANCHOR + 2 * DAY, ANCHOR + 4 * DAY],
+            ),
+            ("FREQ=MONTHLY;INTERVAL={iv};COUNT=5", &[ANCHOR]),
+            (
+                "FREQ=MONTHLY;INTERVAL={iv};BYMONTHDAY=15;COUNT=5",
+                &[ANCHOR + 10 * DAY],
+            ),
+            ("FREQ=YEARLY;INTERVAL={iv};COUNT=5", &[ANCHOR]),
+            (
+                "FREQ=YEARLY;INTERVAL={iv};BYMONTH=3;BYMONTHDAY=1;COUNT=5",
+                &[ANCHOR + 55 * DAY],
+            ),
+        ];
+        for iv in ["9223372036854775807", "100000000000"] {
+            for (tpl, expected) in cases {
+                let rrule = tpl.replace("{iv}", iv);
+                let text = cal_with(&format!(
+                    "BEGIN:VEVENT\r\nUID:huge\r\nDTSTART:20260105T100000Z\r\nDURATION:PT1H\r\nRRULE:{rrule}\r\nEND:VEVENT"
+                ));
+                let direct = parse_ics(&text, &Tz::utc()).unwrap();
+                let windowed = parse_ics_in_window(&text, &Tz::utc(), from_ms, until_ms).unwrap();
+                for (label, out) in [("parse_ics", &direct), ("in_window", &windowed)] {
+                    assert_eq!(out.skipped, 0, "{label} {rrule}: {out:?}");
+                    assert!(out.skip_reasons.len() <= MAX_SKIP_REASONS);
+                    assert_eq!(out.items.len(), expected.len(), "{label} {rrule}: {out:?}");
+                    for (item, want_start) in out.items.iter().zip(expected.iter()) {
+                        assert_eq!(item.started_at, *want_start, "{label} {rrule}");
+                        assert_eq!(item.ended_at, *want_start + HOUR, "{label} {rrule}");
+                        assert!(item.started_at >= ANCHOR, "{label} {rrule}");
+                        assert_eq!(
+                            crate::ymd_of(Tz::utc().day_of(item.started_at)).0,
+                            2026,
+                            "{label} {rrule}"
+                        );
+                    }
+                }
+                for item in &windowed.items {
+                    assert!(item.started_at >= from_ms && item.started_at < until_ms);
+                    assert!(item.ended_at > item.started_at);
+                }
+            }
+
+            // When period 0's filters all precede DTSTART, nothing is selected
+            // and the huge next step must not wrap into later fake periods.
+            let rrule = format!("FREQ=MONTHLY;INTERVAL={iv};BYMONTHDAY=15;COUNT=3");
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:empty-first\r\nDTSTART:20260120T100000Z\r\nDURATION:PT1H\r\nRRULE:{rrule}\r\nEND:VEVENT"
+            ));
+            for out in [
+                parse_ics(&text, &Tz::utc()).unwrap(),
+                parse_ics_in_window(&text, &Tz::utc(), from_ms, until_ms).unwrap(),
+            ] {
+                assert_eq!(out.items.len(), 0, "{rrule}: {out:?}");
+                assert_eq!(out.skipped, 0, "{rrule}: {out:?}");
+                assert!(out.skip_reasons.is_empty());
+            }
+        }
     }
 }
