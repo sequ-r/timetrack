@@ -17,6 +17,11 @@ pub mod envelope;
 pub mod folder;
 pub mod key;
 pub mod merge;
+mod merge_skew;
+
+#[cfg(test)]
+#[path = "sync/tests/merge_skew.rs"]
+mod merge_skew_tests;
 
 #[cfg(test)]
 mod tests {

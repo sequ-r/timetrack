@@ -12,7 +12,6 @@
 //! plan so the caller can commit all winning state, tombstones, conflicts, peer
 //! state, and watermarks atomically.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -25,12 +24,19 @@ use timetrack_store::{
 use super::envelope::{
     ENVELOPE_FORMAT_VERSION, Envelope, SyncedEntry, SyncedProject, SyncedSource, SyncedTombstone,
 };
+use super::merge_skew::{
+    SkewAudit, skew_live_winner, skew_losers_live, skew_losers_tomb, skew_tomb_winner,
+    skew_tomb_wins, skew_tombs_ignored,
+};
 
 /// Stale peer warning threshold shown in status views (7 days).
 pub const STALE_PEER_WARNING_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Peers that have not published within 90 days are departed and quarantined (ADR 0020, #175).
 pub const DEPARTURE_HORIZON_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// Maximum clock skew ahead of local `now_ms` tolerated before non-skewed candidates win (10 minutes, #213).
+pub const MAX_CLOCK_SKEW_MS: i64 = 10 * 60 * 1000;
 
 /// Serialized losing-record payload preserved in the local `sync_conflicts` journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,80 +214,20 @@ impl Default for MergeOutcome {
     }
 }
 
-#[derive(Clone, Copy)]
-struct VersionKey<'a> {
-    ts: i64,
-    dev: &'a str,
-}
-
-impl<'a> VersionKey<'a> {
-    fn cmp_key(&self, other: &Self) -> Ordering {
-        self.ts.cmp(&other.ts).then_with(|| self.dev.cmp(other.dev))
-    }
-}
-
 #[derive(Clone)]
-struct LiveCandidate<T> {
-    value: T,
-    updated_at: i64,
-    device_id: String,
+pub(super) struct LiveCandidate<T> {
+    pub(super) value: T,
+    pub(super) updated_at: i64,
+    pub(super) device_id: String,
     /// `None` when originating from local SQLite; `Some(env_dev, env_merged_through)`
     /// when read from a peer envelope.
-    from_peer: Option<(String, i64)>,
+    pub(super) from_peer: Option<(String, i64)>,
 }
 
 #[derive(Clone)]
-struct TombCandidate {
-    tombstone: Tombstone,
-    from_peer_merged_through: Option<i64>,
-}
-
-fn pick_winning_live<T>(candidates: &[LiveCandidate<T>]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for (idx, cand) in candidates.iter().enumerate() {
-        let replace = match best {
-            None => true,
-            Some(b) => {
-                let cur = VersionKey {
-                    ts: cand.updated_at,
-                    dev: &cand.device_id,
-                };
-                let prev = VersionKey {
-                    ts: candidates[b].updated_at,
-                    dev: &candidates[b].device_id,
-                };
-                cur.cmp_key(&prev) == Ordering::Greater
-            }
-        };
-        if replace {
-            best = Some(idx);
-        }
-    }
-    best
-}
-
-fn pick_winning_tomb(candidates: &[TombCandidate]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for (idx, cand) in candidates.iter().enumerate() {
-        let replace = match best {
-            None => true,
-            Some(b) => {
-                let cur = VersionKey {
-                    ts: cand.tombstone.deleted_at,
-                    dev: &cand.tombstone.device_id,
-                };
-                let prev = VersionKey {
-                    ts: candidates[b].tombstone.deleted_at,
-                    dev: &candidates[b].tombstone.device_id,
-                };
-                cur.cmp_key(&prev) == Ordering::Greater
-            }
-        };
-        if replace {
-            best = Some(idx);
-        }
-    }
-    best
+pub(super) struct TombCandidate {
+    pub(super) tombstone: Tombstone,
+    pub(super) from_peer_merged_through: Option<i64>,
 }
 
 fn peer_prev_seen(prev_peers: &[SyncPeerRow], dev_id: &str) -> i64 {
@@ -293,7 +239,7 @@ fn peer_prev_seen(prev_peers: &[SyncPeerRow], dev_id: &str) -> i64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_conflict_row(
+pub(super) fn make_conflict_row(
     kind: &str,
     record_id: &str,
     recorded_at: i64,
@@ -318,7 +264,7 @@ fn make_conflict_row(
     })
 }
 
-trait SyncRecord: Clone {
+pub(super) trait SyncRecord: Clone {
     fn version(&self) -> (i64, &str);
     fn content_eq(&self, other: &Self) -> bool;
     fn conflict_payload(&self) -> ConflictPayload;
@@ -395,10 +341,10 @@ impl SyncRecord for ExternalSourceRow {
     }
 }
 
-struct FamilyContext<'a> {
-    kind: &'a str,
+pub(super) struct FamilyContext<'a> {
+    pub(super) kind: &'a str,
     prev_peers: &'a [SyncPeerRow],
-    now_ms: i64,
+    pub(super) now_ms: i64,
 }
 
 struct FamilyResolution<T> {
@@ -415,6 +361,7 @@ fn resolve_family<T: SyncRecord>(
     all_candidates: BTreeMap<String, Vec<LiveCandidate<T>>>,
     all_tombstones: BTreeMap<String, Vec<TombCandidate>>,
     local_tombstones: &HashMap<String, Tombstone>,
+    skew: &mut SkewAudit,
 ) -> FamilyResolution<T> {
     let kind = ctx.kind;
     let prev_peers = ctx.prev_peers;
@@ -432,25 +379,15 @@ fn resolve_family<T: SyncRecord>(
     for id in all_ids {
         let cands = all_candidates.get(&id).map(Vec::as_slice).unwrap_or(&[]);
         let tombs = all_tombstones.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-        let best_live_idx = pick_winning_live(cands);
-        let best_tomb_idx = pick_winning_tomb(tombs);
-
-        let tomb_wins = match (best_tomb_idx, best_live_idx) {
-            (Some(_), None) => true,
-            (Some(ti), Some(li)) => {
-                let t = &tombs[ti].tombstone;
-                let l = &cands[li];
-                VersionKey {
-                    ts: t.deleted_at,
-                    dev: &t.device_id,
-                }
-                .cmp_key(&VersionKey {
-                    ts: l.updated_at,
-                    dev: &l.device_id,
-                }) != Ordering::Less
-            }
-            (None, _) => false,
-        };
+        let best_live_idx = skew_live_winner(cands, now_ms);
+        let best_tomb_idx = skew_tomb_winner(tombs, now_ms);
+        let tomb_wins = skew_tomb_wins(
+            best_tomb_idx.map(|i| &tombs[i]),
+            best_live_idx.map(|i| &cands[i]),
+            local_map.get(&id),
+            now_ms,
+        );
+        skew_tombs_ignored(ctx, &id, tombs, best_tomb_idx, tomb_wins, skew);
 
         if tomb_wins {
             let winning_tomb = &tombs[best_tomb_idx.unwrap()];
@@ -510,6 +447,7 @@ fn resolve_family<T: SyncRecord>(
                     conflicts.push(row);
                 }
             }
+            skew_losers_tomb(ctx, &id, t, cands, skew, &mut conflicts);
         } else if let Some(li) = best_live_idx {
             let winner = &cands[li];
             if local_tombstones.contains_key(&id) {
@@ -572,6 +510,15 @@ fn resolve_family<T: SyncRecord>(
                     conflicts.push(row);
                 }
             }
+            skew_losers_live(
+                ctx,
+                &id,
+                winner,
+                cands,
+                local_map.get(&id),
+                skew,
+                &mut conflicts,
+            );
         }
     }
 
@@ -913,6 +860,7 @@ pub fn merge_snapshots(
         }
     }
 
+    let mut skew_audit = SkewAudit::default();
     let FamilyResolution {
         winners: proj_winners,
         deletes: proj_del,
@@ -929,6 +877,7 @@ pub fn merge_snapshots(
         proj_cands,
         proj_tombs,
         &local_proj_tombs,
+        &mut skew_audit,
     );
     let FamilyResolution {
         winners: entry_winners,
@@ -946,6 +895,7 @@ pub fn merge_snapshots(
         entry_cands,
         entry_tombs,
         &local_entry_tombs,
+        &mut skew_audit,
     );
     let FamilyResolution {
         winners: mut source_winners,
@@ -963,6 +913,7 @@ pub fn merge_snapshots(
         source_cands,
         source_tombs,
         &local_source_tombs,
+        &mut skew_audit,
     );
 
     // Resolve any offline duplicate-source `(kind, locator)` collisions
@@ -1182,6 +1133,7 @@ pub fn merge_snapshots(
         + outcome.write.delete_sources.len();
     outcome.new_conflicts = outcome.write.new_conflicts.len();
 
+    skew_audit.emit_warnings(&mut outcome.warnings);
     if outcome.warnings.is_empty() {
         outcome.write.last_error = Some(None);
     } else {
