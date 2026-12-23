@@ -75,7 +75,11 @@ impl Drop for ChildGuard {
 #[test]
 fn tray_registers_with_watcher_and_exposes_icon_tooltip() {
     async_io::block_on(async {
-        let dir = std::env::temp_dir().join(format!("timetrack-tray-test-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("timetrack-tray-test-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("bus.conf"), BUS_CONF).unwrap();
 

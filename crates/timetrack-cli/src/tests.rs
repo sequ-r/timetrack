@@ -1283,7 +1283,13 @@ fn dispatch_covers_all_top_level_command_groups() {
     use std::sync::{Arc, Mutex};
     use timetrack_proto::socket::{Frame, Listener, Request, Response, read_frame, write_frame};
 
-    let dir = std::env::temp_dir().join(format!("timetrack-cli-dispatch-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "timetrack-cli-dispatch-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("tt.sock");
     let _ = std::fs::remove_file(&sock);

@@ -35,8 +35,13 @@ use timetrack_proto::{Client, EntrySource};
 #[test]
 fn tray_menu_quick_add_undo_and_delete_round_trip() {
     async_io::block_on(async {
-        let dir =
-            std::env::temp_dir().join(format!("timetrack-tray-quickadd-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "timetrack-tray-quickadd-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
         let address = common::start_private_bus(&dir);
         common::point_at_private_bus(&address, &dir);
 
