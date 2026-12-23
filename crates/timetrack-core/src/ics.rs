@@ -855,7 +855,7 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
                     };
                     let _ = date;
                     rule.until_instant = Some(prop_instant(&probe, zone)?);
-                } else if v.len() == 8 {
+                } else if v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()) {
                     let day = format!("{}-{}-{}", &v[0..4], &v[4..6], &v[6..8]);
                     let midday = crate::parse_anchor_day(&day, "until", zone).ok()?;
                     rule.until_day = Some(zone.day_of(midday));
@@ -870,7 +870,8 @@ fn parse_rrule(value: &str, zone: &Tz) -> Option<RRule> {
                     if token.len() < 2 {
                         return None;
                     }
-                    let (ord, wd) = token.split_at(token.len() - 2);
+                    let at = token.len() - 2;
+                    let (ord, wd) = token.get(..at).zip(token.get(at..))?;
                     let weekday = weekday_code(wd)?;
                     let ordinal = if ord.is_empty() {
                         None
@@ -1366,7 +1367,8 @@ fn prop_instant(prop: &Prop, default_tz: &Tz) -> Option<i64> {
     } else {
         (time, default_tz.clone())
     };
-    if time.len() < 6 || !time[..6].chars().all(|c| c.is_ascii_digit()) {
+    let tb = time.as_bytes();
+    if tb.len() < 6 || !tb[..6].iter().all(u8::is_ascii_digit) {
         return None;
     }
     let midday = crate::parse_anchor_day(&day, "ics day", &zone).ok()?;
@@ -2427,5 +2429,321 @@ mod tests {
         let out = parse_ics(&mixed, &Tz::utc()).unwrap();
         assert_eq!(out.skipped, 48);
         assert_eq!(out.skip_reasons.len(), MAX_SKIP_REASONS);
+    }
+
+    const JAN1_UTC: i64 = 1_767_225_600_000;
+    const WIN_UNTIL: i64 = 1_798_848_000_000;
+    const GOOD_EVENT: &str = "BEGIN:VEVENT\r\nUID:ok\r\nSUMMARY:Good event\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nEND:VEVENT";
+
+    /// Run both public entry points and require `Ok` from each. Every
+    /// assertion caller makes must hold for both outputs, so test items
+    /// carry explicit `Z` instants inside [JAN1_UTC, WIN_UNTIL).
+    fn parse_both_entry_points(text: &str) -> [IcsParse; 2] {
+        let direct = parse_ics(text, &Tz::utc()).expect("valid VCALENDAR header");
+        let rome = Tz::parse("Europe/Rome").unwrap();
+        let windowed =
+            parse_ics_in_window(text, &rome, JAN1_UTC, WIN_UNTIL).expect("valid VCALENDAR header");
+        [direct, windowed]
+    }
+
+    fn cal_with(body: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{body}\r\nEND:VCALENDAR\r\n")
+    }
+
+    #[test]
+    fn dtstart_utf8_time_panic_reproducer_skips_item() {
+        let bad_starts = [
+            // Exact Bug 1 reproducer, with and without DTEND.
+            ("DTSTART:20260101T1234€", "DTEND:20260101T110000Z\r\n"),
+            ("DTSTART:20260101T1234€", ""),
+            // TZID parameter and trailing Z suffix (stripped before the time guard).
+            (
+                "DTSTART;TZID=Europe/Rome:20260101T1234€",
+                "DTEND:20260101T110000Z\r\n",
+            ),
+            ("DTSTART:20260101T1234€Z", "DTEND:20260101T110000Z\r\n"),
+        ];
+        for (dtstart, dtend) in bad_starts {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:bad\r\nSUMMARY:Bad start\r\n{dtstart}\r\n{dtend}END:VEVENT\r\n{GOOD_EVENT}"
+            ));
+            for out in parse_both_entry_points(&text) {
+                assert_eq!(out.items.len(), 1, "{dtstart} / {dtend}: {out:?}");
+                assert_eq!(out.items[0].uid, "ok");
+                assert_eq!(out.items[0].started_at, JAN1_UTC + 10 * HOUR);
+                assert_eq!(out.items[0].ended_at, JAN1_UTC + 11 * HOUR);
+                assert_eq!(out.skipped, 1, "{dtstart} / {dtend}");
+                assert_eq!(out.skip_reasons.len(), 1);
+                assert!(!out.skip_reasons[0].is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn other_datetime_props_utf8_time_never_panics_and_follow_doc() {
+        // Unparseable DTEND, DUE, or RDATE refuse their component once.
+        for bad_lines in [
+            "DTSTART:20260101T100000Z\r\nDTEND:20260101T1234€",
+            "DTSTART:20260101T100000Z\r\nRDATE:20260101T1234€",
+            "DTSTART:20260101T100000Z\r\nRDATE:20260102T100000Z,20260101T1234€",
+        ] {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:bad\r\n{bad_lines}\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+            ));
+            for out in parse_both_entry_points(&text) {
+                assert_eq!(out.items.len(), 1, "{bad_lines}: {out:?}");
+                assert_eq!(out.items[0].uid, "ok");
+                assert_eq!(out.skipped, 1, "{bad_lines}");
+                assert_eq!(out.skip_reasons.len(), 1);
+                assert!(!out.skip_reasons[0].is_empty());
+            }
+        }
+
+        // DUE on a VTODO.
+        let todo = cal_with(&format!(
+            "BEGIN:VTODO\r\nUID:bad-due\r\nDTSTART:20260101T100000Z\r\nDUE:20260101T1234€\r\nEND:VTODO\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&todo) {
+            assert_eq!(out.items.len(), 1, "{out:?}");
+            assert_eq!(out.items[0].uid, "ok");
+            assert_eq!(out.skipped, 1);
+            assert_eq!(out.skip_reasons.len(), 1);
+            assert!(!out.skip_reasons[0].is_empty());
+        }
+
+        // EXDATE ignores unparseable values per the conformance matrix: a lone
+        // bad value excludes nothing; alongside a valid value only the valid
+        // instant is excluded, and the emptied series is not "skipped".
+        let ex_only = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:ex-only\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nEXDATE:20260101T1234€\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&ex_only) {
+            assert_eq!(out.items.len(), 2, "{out:?}");
+            assert_eq!(out.items[0].uid, "ex-only");
+            assert_eq!(out.items[1].uid, "ok");
+            assert_eq!(out.skipped, 0);
+            assert!(out.skip_reasons.is_empty());
+        }
+        let ex_mix = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:ex-mix\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nEXDATE:20260101T100000Z,20260101T1234€\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&ex_mix) {
+            assert_eq!(out.items.len(), 1, "{out:?}");
+            assert_eq!(out.items[0].uid, "ok");
+            assert_eq!(out.skipped, 0);
+            assert!(out.skip_reasons.is_empty());
+        }
+
+        // Malformed RECURRENCE-ID on an override skips that override once,
+        // while the master's series still expands alongside the valid event.
+        let series = cal_with(&format!(
+            "BEGIN:VEVENT\r\nUID:rid-series\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:rid-series\r\nRECURRENCE-ID:20260101T1234€\r\nDTSTART:20260102T100000Z\r\nDTEND:20260102T110000Z\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+        ));
+        for out in parse_both_entry_points(&series) {
+            assert_eq!(out.items.len(), 4, "{out:?}");
+            assert_eq!(out.skipped, 1, "{out:?}");
+            assert_eq!(out.skip_reasons.len(), 1);
+            assert!(!out.skip_reasons[0].is_empty());
+            let mut series_starts: Vec<i64> = out
+                .items
+                .iter()
+                .filter(|i| i.uid == "rid-series")
+                .map(|i| {
+                    assert_eq!(i.ended_at - i.started_at, HOUR);
+                    i.started_at
+                })
+                .collect();
+            series_starts.sort_unstable();
+            assert_eq!(
+                series_starts,
+                vec![
+                    JAN1_UTC + 10 * HOUR,
+                    JAN1_UTC + 34 * HOUR,
+                    JAN1_UTC + 58 * HOUR,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn until_non_ascii_utf8_never_panics_and_skips_rule() {
+        let eight_byte_untils = [
+            "éabcdef", // é at bytes 0..2
+            "abcédef", // é at bytes 3..5
+            "abcdéef", // é at bytes 4..6
+            "abcdeéf", // exact Bug 2 reproducer, é at bytes 5..7
+            "abcdefé", // é at bytes 6..8
+            "abc€de",  // € at bytes 3..6
+            "abcde€",  // € at bytes 5..8
+        ];
+        for v in eight_byte_untils {
+            assert_eq!(v.len(), 8, "{v:?} must be 8 bytes to enter the DATE branch");
+        }
+        let rules: Vec<String> = eight_byte_untils
+            .iter()
+            .map(|u| format!("FREQ=DAILY;UNTIL={u}"))
+            .chain(
+                [
+                    "FREQ=DAILY;UNTIL=20260101T1234€Z",
+                    "FREQ=DAILY;UNTIL=20260101T1234€",
+                    "FREQ=DAILY;UNTIL=20260101Té23456",
+                    "FREQ=DAILY;UNTIL=T123456€",
+                ]
+                .into_iter()
+                .map(str::to_string),
+            )
+            .collect();
+        for rule in &rules {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:bad-until\r\nSUMMARY:Bad until\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:{rule}\r\nEND:VEVENT\r\n{GOOD_EVENT}"
+            ));
+            for out in parse_both_entry_points(&text) {
+                assert_eq!(out.items.len(), 1, "{rule}: {out:?}");
+                assert_eq!(out.items[0].uid, "ok");
+                assert_eq!(out.items[0].started_at, JAN1_UTC + 10 * HOUR);
+                assert_eq!(out.items[0].ended_at, JAN1_UTC + 11 * HOUR);
+                assert_eq!(out.skipped, 1, "{rule}");
+                assert!(!out.skip_reasons.is_empty(), "{rule}");
+            }
+        }
+
+        // Valid DATE and DATE-TIME UNTIL values keep working unchanged.
+        for (until, expected_starts) in [
+            (
+                "20260103",
+                vec![
+                    JAN1_UTC + 10 * HOUR,
+                    JAN1_UTC + 34 * HOUR,
+                    JAN1_UTC + 58 * HOUR,
+                ],
+            ),
+            ("20260101T123456Z", vec![JAN1_UTC + 10 * HOUR]),
+        ] {
+            let text = cal_with(&format!(
+                "BEGIN:VEVENT\r\nUID:valid-until\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;UNTIL={until}\r\nEND:VEVENT"
+            ));
+            for out in parse_both_entry_points(&text) {
+                let starts: Vec<i64> = out.items.iter().map(|i| i.started_at).collect();
+                assert_eq!(starts, expected_starts, "UNTIL={until}");
+                assert_eq!(out.skipped, 0, "UNTIL={until}");
+                assert!(out.skip_reasons.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn multibyte_insertion_sweep_never_panics() {
+        let inserts = ["é", "€", "🚀", "e\u{301}", "\u{202e}", "\u{0}", "\u{85}"];
+        let boundaries = |base: &str| -> Vec<usize> {
+            base.char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(base.len()))
+                .collect()
+        };
+        let insert_at =
+            |base: &str, idx: usize, ins: &str| format!("{}{}{}", &base[..idx], ins, &base[idx..]);
+
+        let mut calendars: Vec<String> = Vec::new();
+
+        // DATE-TIME templates through every prop_instant property.
+        for base in ["20260101T123456", "20260101T123456Z"] {
+            for idx in boundaries(base) {
+                for ins in inserts {
+                    let value = insert_at(base, idx, ins);
+                    for prop_name in [
+                        "DTSTART",
+                        "DTSTART;TZID=Europe/Rome",
+                        "DTEND",
+                        "DUE",
+                        "RDATE",
+                        "EXDATE",
+                    ] {
+                        let line = format!("{prop_name}:{value}");
+                        let component = if prop_name == "DUE" {
+                            format!(
+                                "BEGIN:VTODO\r\nUID:s\r\nDTSTART:20260101T100000Z\r\n{line}\r\nEND:VTODO"
+                            )
+                        } else if prop_name.starts_with("DTSTART") {
+                            format!(
+                                "BEGIN:VEVENT\r\nUID:s\r\n{line}\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT"
+                            )
+                        } else {
+                            format!(
+                                "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\n{line}\r\nEND:VEVENT"
+                            )
+                        };
+                        calendars.push(cal_with(&component));
+                    }
+                    calendars.push(cal_with(&format!(
+                        "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n\
+                         BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:{value}\r\nDTSTART:20260102T100000Z\r\nDTEND:20260102T110000Z\r\nEND:VEVENT"
+                    )));
+                }
+            }
+        }
+
+        // Date-only base: non-T UNTIL, VALUE=DATE DTSTART, bare date DTSTART.
+        for idx in boundaries("20260101") {
+            for ins in inserts {
+                let value = insert_at("20260101", idx, ins);
+                calendars.push(cal_with(&format!(
+                    "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;UNTIL={value}\r\nEND:VEVENT"
+                )));
+                calendars.push(cal_with(&format!(
+                    "BEGIN:VEVENT\r\nUID:s\r\nDTSTART;VALUE=DATE:{value}\r\nDTEND:20260101T110000Z\r\nEND:VEVENT"
+                )));
+                calendars.push(cal_with(&format!(
+                    "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:{value}\r\nDTEND:20260101T110000Z\r\nEND:VEVENT"
+                )));
+            }
+        }
+
+        // UNTIL date-time values.
+        for base in ["20260101T123456", "20260101T123456Z"] {
+            for idx in boundaries(base) {
+                for ins in inserts {
+                    let value = insert_at(base, idx, ins);
+                    calendars.push(cal_with(&format!(
+                        "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:FREQ=DAILY;UNTIL={value}\r\nEND:VEVENT"
+                    )));
+                }
+            }
+        }
+
+        // Whole RRULE text (tokenization, keys, numbers, BYDAY, WKST).
+        for rule_base in [
+            "FREQ=DAILY;INTERVAL=10",
+            "FREQ=WEEKLY;BYDAY=MO,WE;INTERVAL=10",
+            "FREQ=WEEKLY;BYDAY=MO;WKST=SU;COUNT=5",
+        ] {
+            for idx in boundaries(rule_base) {
+                for ins in inserts {
+                    let rule = insert_at(rule_base, idx, ins);
+                    calendars.push(cal_with(&format!(
+                        "BEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\nRRULE:{rule}\r\nEND:VEVENT"
+                    )));
+                }
+            }
+        }
+
+        let utc = Tz::utc();
+        let rome = Tz::parse("Europe/Rome").unwrap();
+        let mut parse_calls = 0usize;
+        for cal in &calendars {
+            let a = parse_ics(cal, &utc).expect("has VCALENDAR header");
+            let b =
+                parse_ics_in_window(cal, &rome, JAN1_UTC, WIN_UNTIL).expect("has VCALENDAR header");
+            parse_calls += 2;
+            for out in [&a, &b] {
+                assert!(out.skip_reasons.len() <= MAX_SKIP_REASONS, "{out:?}");
+                assert!(out.skip_reasons.len() <= out.skipped, "{out:?}");
+                for item in &out.items {
+                    assert!(item.ended_at > item.started_at, "{item:?} from {cal:?}");
+                }
+            }
+        }
+        assert!(calendars.len() > 2000, "{}", calendars.len());
+        assert_eq!(parse_calls, calendars.len() * 2);
     }
 }
