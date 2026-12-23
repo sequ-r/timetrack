@@ -152,7 +152,7 @@ pub(super) fn spawn_service_thread() -> (Receiver<Snapshot>, Receiver<Msg>, Send
                 Ok(Action::StartService) => {
                     timetrack_proto::socket::try_spawn_service();
                 }
-                Ok(Action::Refresh | Action::LoadMoreEntries) => {}
+                Ok(Action::Refresh | Action::LoadMoreEntries | Action::PreviewExport { .. }) => {}
                 Ok(_) => {
                     if let Some(note) = last_error.clone()
                         && tx.send(Msg::Error(note)).is_err()
@@ -240,40 +240,31 @@ pub(super) fn spawn_service_thread() -> (Receiver<Snapshot>, Receiver<Msg>, Send
                     Ok(Action::MergeEntries { ids }) => {
                         report(&tx, client.merge(&ids).map(|_| ()));
                     }
-                    Ok(Action::ExportCsv(call)) => {
-                        let fetched = match &call {
-                            ExportCall::Scoped(req) => {
-                                let scope_str = req.scope.as_str().to_string();
-                                match req.anchor_ms {
-                                    Some(at) => client.export_csv_at(&scope_str, at),
-                                    None => client.export_csv(&scope_str),
-                                }
-                            }
-                            ExportCall::Range(req) => {
-                                client.export_csv_range(req.from_ms, req.to_ms)
-                            }
-                        };
-                        match fetched {
-                            Ok(csv) => {
-                                let tx = tx.clone();
-                                std::thread::spawn(move || {
-                                    async_io::block_on(async move {
-                                        match call {
-                                            ExportCall::Scoped(req) => {
-                                                save_export(tx, csv, req).await;
-                                            }
-                                            ExportCall::Range(req) => {
-                                                save_range_export(tx, csv, req).await;
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Msg::Error(StatusMsg::from(&e)));
-                            }
-                        }
+                    Ok(Action::PreviewExport { request_id, call }) => {
+                        let result =
+                            fetch_export_csv(&client, &call).map_err(|e| StatusMsg::from(&e).text);
+                        let _ = tx.send(Msg::ExportPreview { request_id, result });
                     }
+                    Ok(Action::ExportCsv(call)) => match fetch_export_csv(&client, &call) {
+                        Ok(csv) => {
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                async_io::block_on(async move {
+                                    match call {
+                                        ExportCall::Scoped(req) => {
+                                            save_export(tx, csv, req).await;
+                                        }
+                                        ExportCall::Range(req) => {
+                                            save_range_export(tx, csv, req).await;
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::Error(StatusMsg::from(&e)));
+                        }
+                    },
                     Ok(Action::RefreshSources { id }) => {
                         report(&tx, client.refresh_source(id.as_deref()).map(|_| ()));
                     }
@@ -617,6 +608,24 @@ fn apply_credential(
             .set_source_credential(id, username, secret.expose())
             .map(|_| ()),
         CredentialSave::Remove => client.remove_source_credential(id).map(|_| ()),
+    }
+}
+
+/// Fetch the exact CSV an export call asks the service for. Shared by the
+/// save path and the preview cache so preview always reads what save writes.
+fn fetch_export_csv(
+    client: &timetrack_proto::Client,
+    call: &ExportCall,
+) -> Result<String, ClientError> {
+    match call {
+        ExportCall::Scoped(req) => {
+            let scope_str = req.scope.as_str().to_string();
+            match req.anchor_ms {
+                Some(at) => client.export_csv_at(&scope_str, at),
+                None => client.export_csv(&scope_str),
+            }
+        }
+        ExportCall::Range(req) => client.export_csv_range(req.from_ms, req.to_ms),
     }
 }
 

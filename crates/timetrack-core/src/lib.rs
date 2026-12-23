@@ -53,10 +53,10 @@ pub use aggregate::{
     month_of, month_totals, snapshot_totals, totals_in_day_range, week_totals, ymd_of,
 };
 pub use export::{
-    CSV_HEADER, ExportScope, ImportError, ImportedEntry, anchor_day_string,
+    CSV_HEADER, ExportPreviewItem, ExportScope, ImportError, ImportedEntry, anchor_day_string,
     default_export_filename, entries_in_scope, entries_in_scope_at, entry_in_scope, escape_field,
     export_csv, export_csv_at, export_csv_between, format_export_status, format_local_iso8601,
-    month_id, parse_export_csv, week_id,
+    month_id, parse_export_csv, parse_export_preview, week_id,
 };
 pub use ics::{ExternalItem, ExternalKind, IcsParse, NotIcs, parse_ics, parse_ics_in_window};
 pub use model::{

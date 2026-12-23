@@ -327,6 +327,47 @@ pub fn export_csv_between(store: &Store, from_ms: i64, to_ms: i64, tz: &Tz) -> S
     render_rows(store, entries, tz)
 }
 
+/// One entry read back from an export CSV for the GUI's preview pane:
+/// identity, project name, description and formatted duration, in the exact
+/// order the export file carries them (oldest first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportPreviewItem {
+    pub id: String,
+    pub project: String,
+    pub description: String,
+    pub duration: String,
+}
+
+/// Read a TimeTrack export CSV into preview entries without re-validating
+/// rules or re-parsing timestamps, so any file this module renders parses.
+///
+/// Membership and order come straight from the CSV records, which keeps a
+/// client preview identical to the exported document. Returns `None` when
+/// the header or a field count is not our own format.
+pub fn parse_export_preview(csv: &str) -> Option<Vec<ExportPreviewItem>> {
+    let records = parse_csv_records(csv);
+    let (header, _) = records.first()?;
+    if header.join(",") != CSV_HEADER {
+        return None;
+    }
+    let mut out = Vec::with_capacity(records.len().saturating_sub(1));
+    for (fields, _) in &records[1..] {
+        if fields.len() == 1 && fields[0].is_empty() {
+            continue;
+        }
+        if fields.len() != 9 {
+            return None;
+        }
+        out.push(ExportPreviewItem {
+            id: unneutralize_formula(&fields[0]),
+            project: unneutralize_formula(&fields[1]),
+            description: unneutralize_formula(&fields[2]),
+            duration: fields[5].clone(),
+        });
+    }
+    Some(out)
+}
+
 fn render_rows(store: &Store, entries: Vec<&crate::Entry>, tz: &Tz) -> String {
     let mut out = String::from(CSV_HEADER);
     out.push('\n');
@@ -1240,5 +1281,60 @@ mod tests {
             "cccccccc-0000-4000-8000-000000000002",
         );
         assert_eq!(parse_export_csv(&swapped, &utc()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn preview_csv_reader_keeps_file_order_and_fields() {
+        let mut s = Store::default();
+        s.projects.push(Project {
+            id: "p1".into(),
+            name: "=Formula, \"Work\"".into(),
+            colour: None,
+            archived: false,
+        });
+        for (id, start, desc) in [
+            ("late", 10_800_000_i64, "entry late"),
+            ("first", 0, "=sum(A1)\nline"),
+            ("mid", 3_600_000, "entry mid"),
+        ] {
+            s.entries.push(Entry {
+                id: id.into(),
+                project_id: "p1".into(),
+                description: desc.into(),
+                started_at: start,
+                ended_at: start + 3_600_000,
+                source: EntrySource::Manual,
+                note: None,
+            });
+        }
+        let csv = export_csv_at(&s, ExportScope::All, 0, &utc());
+        let items = parse_export_preview(&csv).expect("our own header parses");
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["first", "mid", "late"],
+            "preview entries follow the oldest-first order of the file"
+        );
+        assert_eq!(items[0].project, "=Formula, \"Work\"");
+        assert_eq!(items[0].description, "=sum(A1)\nline");
+        assert_eq!(items[0].duration, "01:00:00");
+    }
+
+    #[test]
+    fn preview_csv_reader_handles_empty_and_refuses_foreign() {
+        let mut s = Store::default();
+        s.projects.push(Project {
+            id: "p1".into(),
+            name: "Work".into(),
+            colour: None,
+            archived: false,
+        });
+        let empty = export_csv_at(&s, ExportScope::Week, 0, &utc());
+        assert_eq!(parse_export_preview(&empty), Some(Vec::new()));
+        assert_eq!(parse_export_preview(""), None);
+        assert_eq!(parse_export_preview("a,b,c\n1,2,3\n"), None);
+        assert_eq!(
+            parse_export_preview(&format!("{CSV_HEADER}\nbad,row\n")),
+            None
+        );
     }
 }

@@ -92,6 +92,9 @@ impl TimetrackView {
                                     entity.update(cx, |view, cx| {
                                         view.settings_open = false;
                                         view.tab = tab;
+                                        if view.tab == Tab::Export {
+                                            view.request_export_preview(true);
+                                        }
                                         cx.notify();
                                     });
                                 })
