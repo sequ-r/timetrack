@@ -14,8 +14,10 @@ use timetrack_core::{
 };
 
 fn dir(name: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "timetrack-store-test-{}-{name}",
+        "timetrack-store-test-{}-{seq}-{name}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

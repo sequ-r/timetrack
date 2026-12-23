@@ -127,7 +127,10 @@ fn fake_image(marker: &[u8]) -> Vec<u8> {
 }
 
 fn scratch_image(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("tt-update-e2e-{}-{name}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("tt-update-e2e-{}-{seq}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dest = dir.join("TimeTrack-x86_64.AppImage");

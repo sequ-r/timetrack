@@ -95,7 +95,11 @@ fn wait_for_entry(client: &Client, project_id: &str, duration_ms: i64, timeout: 
 #[test]
 fn tray_round_trips_against_the_real_service() {
     async_io::block_on(async {
-        let dir = std::env::temp_dir().join(format!("timetrack-tray-real-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("timetrack-tray-real-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let address = common::start_private_bus(&dir);
         common::point_at_private_bus(&address, &dir);
         let (conn, items) = common::serve_watcher(&address).await;

@@ -31,8 +31,13 @@ fn spawn_tray(address: &str, dir: &std::path::Path) -> ChildGuard {
 #[test]
 fn second_tray_exits_and_only_one_item_registers() {
     async_io::block_on(async {
-        let dir =
-            std::env::temp_dir().join(format!("timetrack-tray-single-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "timetrack-tray-single-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
         let address = common::start_private_bus(&dir);
         let (_conn, items) = common::serve_watcher(&address).await;
 

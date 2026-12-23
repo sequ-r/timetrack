@@ -17,9 +17,17 @@ fn store_at(path: PathBuf) -> SqliteStore {
     SqliteStore::open_at(&path).unwrap()
 }
 
-fn service(name: &str) -> (EntryService, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("tt-svc-{name}"));
+fn unique_test_dir(tag: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tt-svc-{tag}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn service(name: &str) -> (EntryService, PathBuf) {
+    let dir = unique_test_dir(name);
     let path = dir.join("store.json");
     (EntryService::new(store_at(path.clone())).unwrap(), path)
 }
@@ -141,8 +149,7 @@ fn a_legacy_json_store_is_imported_on_first_start() {
     // disk as the backup/rollback -- including across restarts,
     // which must never re-import over newer database state.
     use timetrack_core::JsonStore as LegacyStore;
-    let dir = std::env::temp_dir().join("tt-svc-legacy-import");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("legacy-import");
     let path = dir.join("store.json");
     let legacy = LegacyStore::new(path.clone());
     let mut data = Store {
@@ -622,8 +629,7 @@ fn a_pinned_zone_survives_the_live_refresh() {
     // `new_with_tz` pins (#102): snapshots refresh a live service's
     // zone from the environment, but a pinned test zone must never be
     // replaced under the test, whatever the host zone is.
-    let dir = std::env::temp_dir().join("tt-svc-tz-pinned");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("tz-pinned");
     let svc = EntryService::new_with_tz(store_at(dir.join("store.json")), core::Tz::utc()).unwrap();
     assert_eq!(svc.snapshot().tz, "UTC");
     assert_eq!(svc.snapshot().tz, "UTC");
@@ -636,8 +642,7 @@ fn client_parsed_times_and_service_buckets_agree_across_both_dst_transitions() {
     // service path (totals/exports bucketed by the service's zone)
     // must put the same entry in the same local day and week, on
     // both Rome transition days.
-    let dir = std::env::temp_dir().join("tt-svc-dst-agree");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("dst-agree");
     let rome = core::Tz::parse("Europe/Rome").unwrap();
     let svc = EntryService::new_with_tz(store_at(dir.join("store.json")), rome.clone()).unwrap();
     let p = svc.snapshot().projects.first().cloned().unwrap();
@@ -681,8 +686,7 @@ fn dst_boundary_buckets_correctly_for_a_named_zone() {
     // 2026-07-05 22:30 UTC is Sunday in UTC but Monday 00:30 in Rome
     // (CEST): the service pinned to Europe/Rome must bucket and render
     // it as Monday, not as the Sunday a UTC fallback would choose.
-    let dir = std::env::temp_dir().join("tt-svc-dst-rome");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("dst-rome");
     let path = dir.join("store.json");
     let rome = core::Tz::parse("Europe/Rome").unwrap();
     let svc = EntryService::new_with_tz(store_at(path), rome.clone()).unwrap();
@@ -744,8 +748,7 @@ fn export_rejects_an_unknown_scope() {
 }
 
 fn utc_service(name: &str) -> EntryService {
-    let dir = std::env::temp_dir().join(format!("tt-svc-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir(name);
     let path = dir.join("store.json");
     EntryService::new_with_tz(store_at(path), core::Tz::utc()).unwrap()
 }
@@ -1045,8 +1048,7 @@ fn ambiguous_store() -> Store {
 
 /// A service over pinned ids (written verbatim, never minted).
 fn service_with(name: &str, data: &Store) -> EntryService {
-    let dir = std::env::temp_dir().join(format!("tt-svc-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir(name);
     let path = dir.join("store.json");
     let store = store_at(path);
     store.save_all(data, 1_000).unwrap();
@@ -1284,8 +1286,7 @@ fn confirm_resolves_its_project_before_claiming() {
 use crate::credentials::FakeCredentialStore;
 
 fn service_with_fake(name: &str) -> (EntryService, PathBuf, Arc<FakeCredentialStore>) {
-    let dir = std::env::temp_dir().join(format!("tt-svc-cred-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir(&format!("cred-{name}"));
     let path = dir.join("store.json");
     let fake = Arc::new(FakeCredentialStore::new());
     let svc = EntryService::new_with_credentials(store_at(path.clone()), fake.clone()).unwrap();
@@ -2040,8 +2041,7 @@ fn discovery_validates_before_touching_the_network() {
 
 #[test]
 fn source_id_prefix_resolution_works_and_ambiguous_refuses() {
-    let dir = std::env::temp_dir().join("tt-svc-source-prefix");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("source-prefix");
     let db_path = dir.join("store.db");
     {
         let store = SqliteStore::open_file(&db_path).unwrap();
@@ -2114,8 +2114,7 @@ fn source_id_prefix_resolution_works_and_ambiguous_refuses() {
 
 #[test]
 fn large_store_mutations_stay_consistent_with_snapshot_and_disk() {
-    let dir = std::env::temp_dir().join("tt-svc-20k");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("20k");
     let path = dir.join("store.json");
     let project_id = "11111111-1111-4111-8111-111111111111".to_string();
     let now = now_ms();
@@ -2294,8 +2293,7 @@ fn failed_save_rolls_back_all_targeted_mutations() {
 
 #[test]
 fn bounded_snapshot_caps_20k_past_week_entries_and_fits_small_frame() {
-    let dir = std::env::temp_dir().join("tt-svc-20k-bounded");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = unique_test_dir("20k-bounded");
     let path = dir.join("store.json");
     let project_id = "11111111-1111-4111-8111-111111111111".to_string();
     let now = now_ms();
@@ -2364,8 +2362,7 @@ fn bounded_snapshot_uses_dst_aware_monday_midnight_across_rome_transitions() {
         // using Sunday's +01:00 offset would treat it as Sunday 23:30 and wrongly exclude it.
         ("autumn", "2026-10-25", -30 * 60_000i64),
     ] {
-        let dir = std::env::temp_dir().join(format!("tt-svc-dst-bounded-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = unique_test_dir(&format!("dst-bounded-{tag}"));
         let path = dir.join("store.json");
         let now = core::parse_anchor_day(anchor_day, "anchor", &rome).unwrap();
         let today = rome.day_of(now);

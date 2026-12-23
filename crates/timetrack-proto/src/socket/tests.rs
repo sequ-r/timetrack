@@ -9,6 +9,15 @@ use super::transport::{PathPlatform, SocketEnv, pipe_name_str, socket_path_from}
 use super::*;
 use std::path::PathBuf;
 
+fn unique_test_dir(tag: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tt-sock-{tag}-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[test]
 fn frames_round_trip_and_eof_is_clean() {
     let mut buf: Vec<u8> = Vec::new();
@@ -58,9 +67,7 @@ fn wire_v2_requests_and_responses_round_trip() {
 #[test]
 fn version_mismatch_is_reported_on_api_version_skew() {
     use std::os::unix::net::UnixListener;
-    let dir = std::env::temp_dir().join(format!("tt-sock-skew-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = unique_test_dir("skew");
     let path = dir.join("s.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let server = std::thread::spawn(move || {
@@ -292,9 +299,7 @@ fn pipe_name_str_is_hashed_sanitized_and_unique_across_dirs() {
 #[test]
 fn a_call_round_trips_against_a_one_shot_server() {
     use std::os::unix::net::UnixListener;
-    let dir = std::env::temp_dir().join(format!("tt-sock-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = unique_test_dir("test");
     let path = dir.join("s.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let server = std::thread::spawn(move || {
@@ -328,9 +333,7 @@ fn a_call_round_trips_against_a_one_shot_server() {
 #[test]
 fn wedged_peer_times_out_within_call_timeout() {
     use std::os::unix::net::UnixListener;
-    let dir = std::env::temp_dir().join(format!("tt-sock-wedged-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = unique_test_dir("wedged");
     let path = dir.join("s.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
