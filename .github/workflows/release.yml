@@ -254,8 +254,10 @@ jobs:
       # the AppImage check above), then silent uninstall leaves no program
       # dir behind. Inno Setup's unins000.exe clones itself to %TEMP% and
       # exits before cleanup finishes, so poll briefly for the directory to
-      # vanish. Data preservation needs a seeded store on a clean VM and
-      # stays a manual acceptance step (#158).
+      # vanish. Re-running the installer between install and uninstall covers
+      # the in-place upgrade/repair path, and a seeded sentinel under
+      # %LOCALAPPDATA%\timetrack proves user data survives upgrade and uninstall
+      # (#215). Cleanup at the end leaves no test data dir behind.
       - name: Silent install and uninstall smoke check
         shell: pwsh
         run: |
@@ -269,12 +271,31 @@ jobs:
           }
           & "$app\timetrack.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'installed CLI did not answer --version' }
+          # Seed user data (§15: %LOCALAPPDATA%\timetrack is preserved on
+          # install/upgrade/repair/uninstall; timetrack.iss has no [UninstallDelete]).
+          $data = "$env:LOCALAPPDATA\timetrack"
+          $sentinel = "$data\ci-smoke-sentinel.txt"
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          Set-Content -Path $sentinel -Value 'timetrack-ci-smoke' -NoNewline
+
+          # Upgrade/repair pass: second silent install over the existing install.
+          $upgrade = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0) { throw "upgrade installer exited with $($upgrade.ExitCode)" }
+          foreach ($b in @('timetrack-gui.exe', 'timetrack-service.exe', 'timetrack.exe', 'timetrack-tray.exe')) {
+            if (-not (Test-Path "$app\$b")) { throw "missing installed binary after upgrade: $b" }
+          }
+          if (-not (Test-Path $sentinel)) { throw "upgrade removed user data: $sentinel" }
+          if ((Get-Content $sentinel -Raw) -ne 'timetrack-ci-smoke') { throw "upgrade altered user data: $sentinel" }
           $uninst = Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           if ($uninst.ExitCode -ne 0) { throw "uninstaller exited with $($uninst.ExitCode)" }
           for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) {
             Start-Sleep -Milliseconds 500
           }
           if (Test-Path $app) { throw "uninstall left $app behind" }
+          if (-not (Test-Path $sentinel)) { throw "uninstall removed user data: $sentinel" }
+          if ((Get-Content $sentinel -Raw) -ne 'timetrack-ci-smoke') { throw "uninstall altered user data: $sentinel" }
+          # Leave no test data dir behind on the runner.
+          Remove-Item $data -Recurse -Force
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: TimeTrack-Setup-x86_64
@@ -333,7 +354,8 @@ jobs:
       # layout (all four binaries co-located for the sibling spawn), run
       # the bundled CLI (clap replies before any bus traffic, same as the
       # AppImage check above), verify the signature (ad-hoc sealed when
-      # unsigned, Developer ID when signed), then detach. Data
+      # unsigned, Developer ID when signed), copy the app out, detach and
+      # run the copied CLI outside the DMG (#215). Data
       # preservation and the clean-account walkthrough stay manual
       # acceptance steps (#159).
       - name: Mount the image and smoke-check the bundle
@@ -342,7 +364,8 @@ jobs:
           dmg=(dist/TimeTrack-*.dmg)
           if [ "${#dmg[@]}" -ne 1 ]; then echo "::error::expected one DMG, found ${#dmg[@]}"; exit 1; fi
           hdiutil attach -nobrowse -readonly "${dmg[0]}"
-          trap 'hdiutil detach /Volumes/TimeTrack >/dev/null 2>&1 || true' EXIT
+          tmp_dir=""
+          trap 'hdiutil detach /Volumes/TimeTrack >/dev/null 2>&1 || true; if [ -n "$tmp_dir" ]; then rm -rf "$tmp_dir"; fi' EXIT
           app=/Volumes/TimeTrack/TimeTrack.app
           test -x "$app/Contents/MacOS/timetrack-gui"
           test -x "$app/Contents/MacOS/timetrack-service"
@@ -362,7 +385,16 @@ jobs:
             fi
             echo "Developer ID signed build verified"
           fi
+          # Simulate drag-to-Applications: copy out, detach, run outside the DMG (#215).
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP}/tt-dmg-smoke.XXXXXX")"
+          ditto "$app" "$tmp_dir/TimeTrack.app"
           hdiutil detach /Volumes/TimeTrack
+          if ! "$tmp_dir/TimeTrack.app/Contents/MacOS/timetrack" --version; then
+            echo "::error::copied bundle CLI failed --version outside the DMG mount"
+            exit 1
+          fi
+          rm -rf "$tmp_dir"
+          tmp_dir=""
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: TimeTrack-macos-dmg
