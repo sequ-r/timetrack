@@ -51,10 +51,17 @@ impl TimetrackView {
         let key = self.modal.as_ref().map(ActiveModal::kind);
         let key_str = format!("{key:?}");
         div()
+            .id("prompt-scroll")
             .absolute()
             .top_0()
             .left_0()
             .right_0()
+            // A dialog taller than the content area scrolls instead of being
+            // clipped. Capping the height (rather than pinning the bottom)
+            // keeps a short panel exactly as tall as it is today, so clicks
+            // around it still reach the tab behind.
+            .max_h_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .when_some(self.modal.as_ref(), |el, modal| {

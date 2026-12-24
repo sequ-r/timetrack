@@ -745,6 +745,7 @@ impl Render for TimetrackView {
         let root = div()
             .id("root")
             .track_focus(&self.focus)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -796,7 +797,11 @@ impl Render for TimetrackView {
                             .child(self.render_prompts(resolved_theme, &palette)),
                     )
                     .child(self.render_footer(&palette)),
-            );
+            )
+            // The resize strips overlay the whole window, so they come last
+            // and paint above the content. A maximized window has no edges
+            // left to drag.
+            .when(!maximized, |el| el.children(chrome::resize_handles()));
         self::ime::ImeRoot::wrap(root.into_any_element(), ime_entity, self.focus.clone())
     }
 }

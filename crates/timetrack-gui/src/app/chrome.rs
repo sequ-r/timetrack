@@ -11,7 +11,9 @@
 use super::icons::{Icon, icon};
 use super::theme::Palette;
 use gpui::prelude::*;
-use gpui::{ElementId, MouseButton, Window, WindowControlArea, div, rgba};
+use gpui::{
+    CursorStyle, Div, ElementId, MouseButton, ResizeEdge, Window, WindowControlArea, div, px, rgba,
+};
 
 /// A region of the integrated titlebar that drags the undecorated window.
 pub(super) fn titlebar_drag(
@@ -86,6 +88,61 @@ pub(super) fn window_button(
         ))
         .window_control_area(area)
         .on_click(move |_, window, _| on_click(window))
+}
+
+/// The invisible strips along the window's edges and corners that start an
+/// interactive resize. The window draws its own decorations, so the
+/// compositor provides no frame to grab; without these strips there is
+/// nothing to drag. Edges are thin, corners are square and come last so they
+/// win where they overlap an edge. The strips paint nothing: the cursor style
+/// and the mouse listener alone give each one a hitbox.
+pub(super) fn resize_handles() -> [Div; 8] {
+    const EDGE_PX: f32 = 5.;
+    const CORNER_PX: f32 = 12.;
+
+    fn handle(edge: ResizeEdge, cursor: CursorStyle, place: impl FnOnce(Div) -> Div) -> Div {
+        place(div().absolute().cursor(cursor).on_mouse_down(
+            MouseButton::Left,
+            move |_, window, _| {
+                window.start_window_resize(edge);
+            },
+        ))
+    }
+
+    [
+        handle(ResizeEdge::Top, CursorStyle::ResizeUpDown, |el| {
+            el.top_0().left_0().right_0().h(px(EDGE_PX))
+        }),
+        handle(ResizeEdge::Bottom, CursorStyle::ResizeUpDown, |el| {
+            el.bottom_0().left_0().right_0().h(px(EDGE_PX))
+        }),
+        handle(ResizeEdge::Left, CursorStyle::ResizeLeftRight, |el| {
+            el.left_0().top_0().bottom_0().w(px(EDGE_PX))
+        }),
+        handle(ResizeEdge::Right, CursorStyle::ResizeLeftRight, |el| {
+            el.right_0().top_0().bottom_0().w(px(EDGE_PX))
+        }),
+        handle(
+            ResizeEdge::TopLeft,
+            CursorStyle::ResizeUpLeftDownRight,
+            |el| el.top_0().left_0().w(px(CORNER_PX)).h(px(CORNER_PX)),
+        ),
+        handle(
+            ResizeEdge::TopRight,
+            CursorStyle::ResizeUpRightDownLeft,
+            |el| el.top_0().right_0().w(px(CORNER_PX)).h(px(CORNER_PX)),
+        ),
+        handle(
+            ResizeEdge::BottomLeft,
+            CursorStyle::ResizeUpRightDownLeft,
+            |el| el.bottom_0().left_0().w(px(CORNER_PX)).h(px(CORNER_PX)),
+        ),
+        handle(
+            ResizeEdge::BottomRight,
+            CursorStyle::ResizeUpLeftDownRight,
+            |el| el.bottom_0().right_0().w(px(CORNER_PX)).h(px(CORNER_PX)),
+        ),
+    ]
 }
 
 #[cfg(test)]
