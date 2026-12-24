@@ -27,6 +27,7 @@
 //! source the fallback stops applying to it. Prefer a per-app
 //! password where the provider offers one.
 
+use roxmltree::{Document, Node};
 use std::io::Read;
 use std::time::Duration;
 
@@ -102,25 +103,20 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// Every `href` in a DAV multistatus body, in document order. Tag
-/// prefixes vary by server (`d:href`, `D:href`, plain `href`), so the
-/// scan keys on the local name only.
+/// Every non-empty `href` element's text in a DAV multistatus body, in
+/// document order. Tag prefixes vary by server (`d:href`, `D:href`,
+/// plain `href`), so matching keys on the local name only. XML entities
+/// are decoded once by the parser and comments/CDATA are handled per XML.
 pub fn extract_hrefs(xml: &str) -> Vec<String> {
-    let lower = xml.to_ascii_lowercase();
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(found) = lower[at..].find("href>") {
-        let start = at + found + "href>".len();
-        let Some(end) = lower[start..].find('<') else {
-            break;
-        };
-        let href = xml[start..start + end].trim();
-        if !href.is_empty() {
-            out.push(href.to_string());
-        }
-        at = start + end;
-    }
-    out
+    with_parsed_xml(xml, |root| {
+        root.descendants()
+            .filter(|node| has_local_name(*node, "href"))
+            .map(own_text)
+            .map(|text| text.trim().to_string())
+            .filter(|href| !href.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn resolve_href(collection_url: &str, href: &str) -> String {
@@ -306,158 +302,110 @@ pub struct CaldavCollection {
     pub components: Vec<String>,
 }
 
-/// The inner XML of every element with this local name, in document
-/// order. Prefix-blind and case-blind like [`extract_hrefs`], so
-/// `d:prop`, `C:prop` and bare `prop` all match; a self-closing
-/// element yields an empty string. Sibling same-name elements never
-/// nest for the properties discovery reads, so the first close tag
-/// with the name ends the block.
-fn extract_blocks(xml: &str, local: &str) -> Vec<String> {
-    fn tag_local(tag: &str) -> &str {
-        match tag.rsplit(':').next() {
-            Some(name) => name,
-            None => tag,
+/// Parse `xml` and hand its root node to `f`. Real CalDAV replies
+/// declare their namespace prefixes and parse directly; a standalone
+/// fragment with undeclared prefixes or several top-level elements
+/// retries inside a small wrapper root declaring common DAV namespaces
+/// (plus any further prefixes roxmltree reports), without slicing any
+/// inner XML out of its namespace scope. Entity references are decoded
+/// once during parsing, and comments/CDATA follow XML rules.
+fn with_parsed_xml<T>(xml: &str, f: impl FnOnce(Node<'_, '_>) -> T) -> Option<T> {
+    if let Ok(doc) = Document::parse(xml) {
+        return Some(f(doc.root()));
+    }
+    const COMMON_NS: &str = "xmlns:d=\"DAV:\" xmlns:D=\"DAV:\" \
+        xmlns:c=\"urn:ietf:params:xml:ns:caldav\" \
+        xmlns:cs=\"http://calendarserver.org/ns/\" \
+        xmlns:card=\"urn:ietf:params:xml:ns:carddav\"";
+    // An XML declaration is only valid at the very start of a document.
+    let trimmed = xml.trim_start();
+    let (decl, body) = if trimmed.starts_with("<?xml") {
+        match trimmed.find("?>") {
+            Some(end) => (&trimmed[..end + 2], &trimmed[end + 2..]),
+            None => ("", xml),
+        }
+    } else {
+        ("", xml)
+    };
+    let mut extra_ns = String::new();
+    for _ in 0..16 {
+        let wrapped = format!("{decl}<timetrack-xml {COMMON_NS}{extra_ns}>{body}</timetrack-xml>");
+        match Document::parse(&wrapped) {
+            Ok(doc) => return Some(f(doc.root())),
+            Err(roxmltree::Error::UnknownNamespace(prefix, _)) => {
+                extra_ns.push_str(&format!(" xmlns:{prefix}=\"urn:timetrack:undeclared\""));
+            }
+            Err(_) => return None,
         }
     }
-    let lower = xml.to_ascii_lowercase();
-    let want = local.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        let Some(rel) = lower[at..].find('<') else {
-            break;
-        };
-        let lt = at + rel;
-        // `</`, `<?`, `<!` open no element.
-        let opener = bytes.get(lt + 1).copied().unwrap_or(b'>');
-        if opener == b'/' || opener == b'?' || opener == b'!' {
-            at = lt + 1;
-            continue;
-        }
-        let Some(end_rel) = lower[lt..].find('>') else {
-            break;
-        };
-        let gt = lt + end_rel;
-        let tag = lower[lt + 1..gt].trim_end().trim_end_matches('/');
-        let name: String = tag
-            .split([' ', '\t', '\r', '\n'])
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if tag_local(&name) != want {
-            at = lt + 1;
-            continue;
-        }
-        if lower[lt..gt].trim_end().ends_with('/') {
-            out.push(String::new());
-            at = gt + 1;
-            continue;
-        }
-        // The first close tag with this local name ends the block.
-        let mut close_lt = None;
-        let mut scan = gt + 1;
-        while let Some(found) = lower[scan..].find("</") {
-            let candidate = scan + found;
-            let Some(candidate_end) = lower[candidate..].find('>') else {
-                break;
-            };
-            let close_tag = lower[candidate + 2..candidate + candidate_end]
-                .split([' ', '\t', '\r', '\n'])
-                .next()
-                .unwrap_or("");
-            if tag_local(close_tag) == want {
-                close_lt = Some((candidate, candidate + candidate_end + 1));
-                break;
-            }
-            scan = candidate + 2;
-        }
-        match close_lt {
-            Some((start, end)) => {
-                out.push(xml[gt + 1..start].to_string());
-                at = end;
-            }
-            None => break,
-        }
-    }
-    out
+    None
 }
 
-/// The trimmed text of the first child element with this local name.
-fn first_text(block: &str, local: &str) -> Option<String> {
-    extract_blocks(block, local)
-        .into_iter()
-        .next()
-        .map(|text| decode_entities(text.trim()))
+/// Local-name match ignoring the namespace prefix (`d:href`, `D:href`
+/// and bare `href` all have local name `href`), case-blind like the
+/// previous local-name matching. Non-element nodes never match.
+fn has_local_name(node: Node<'_, '_>, local: &str) -> bool {
+    node.is_element() && node.tag_name().name().eq_ignore_ascii_case(local)
 }
 
-/// Whether the block contains a child *element* with this local name
-/// (a `<prefix:name ...>` or `<prefix:name/>` open tag), so a
+/// Concatenated direct text of an element (text and CDATA runs, never
+/// comments or nested element markup). roxmltree has already decoded
+/// entity and character references once and stripped CDATA markers.
+fn own_text(node: Node<'_, '_>) -> String {
+    node.children()
+        .filter(|child| child.is_text())
+        .filter_map(|child| child.text())
+        .collect()
+}
+
+/// The first element at or below `scope` with this local name.
+fn first_descendant<'a, 'input>(scope: Node<'a, 'input>, local: &str) -> Option<Node<'a, 'input>> {
+    scope
+        .descendants()
+        .find(|node| has_local_name(*node, local))
+}
+
+/// The first non-empty trimmed text of an `href` element under `scope`.
+fn first_href(scope: Node<'_, '_>) -> Option<String> {
+    scope
+        .descendants()
+        .filter(|node| has_local_name(*node, "href"))
+        .map(own_text)
+        .map(|text| text.trim().to_string())
+        .find(|href| !href.is_empty())
+}
+
+/// The trimmed text of the first element with this local name under
+/// `scope` (already entity-decoded once by the parser).
+fn first_text(scope: Node<'_, '_>, local: &str) -> Option<String> {
+    first_descendant(scope, local).map(|node| own_text(node).trim().to_string())
+}
+
+/// Whether `scope` contains a *descendant* element with this local name
+/// (a `<prefix:name ...>` or `<prefix:name/>` element), so a
 /// `resourcetype` holding `<c:calendar/>` reads as a calendar no
-/// matter the prefix — while the word "calendar" in prose does not.
-fn has_element(block: &str, local: &str) -> bool {
-    let lower = block.to_ascii_lowercase();
-    let want = local.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        let Some(rel) = lower[at..].find('<') else {
-            return false;
-        };
-        let lt = at + rel;
-        let opener = bytes.get(lt + 1).copied().unwrap_or(b'>');
-        if opener == b'/' || opener == b'?' || opener == b'!' {
-            at = lt + 1;
-            continue;
-        }
-        let Some(end_rel) = lower[lt..].find('>') else {
-            return false;
-        };
-        let tag = lower[lt + 1..lt + end_rel]
-            .split([' ', '\t', '\r', '\n', '/'])
-            .next()
-            .unwrap_or("");
-        let name = tag.rsplit(':').next().unwrap_or(tag);
-        if name == want {
-            return true;
-        }
-        at = lt + 1;
-    }
-    false
+/// matter the prefix — while prose, CDATA, or comments mentioning
+/// "calendar" do not.
+fn has_element(scope: Node<'_, '_>, local: &str) -> bool {
+    scope
+        .descendants()
+        .skip(1) // skip `scope` itself when it is an element
+        .any(|node| has_local_name(node, local))
 }
 
-/// The five predefined XML entities; display names and hrefs arrive
-/// escaped (`R&amp;D`, query strings), and showing them raw would
-/// corrupt both labels and URLs.
-fn decode_entities(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
-
-/// The component names a `supported-calendar-component-set` block
+/// The component names a `supported-calendar-component-set` element
 /// advertises (`<c:comp name="VEVENT"/>`), uppercased and deduplicated.
-fn component_names(block: &str) -> Vec<String> {
+fn component_names(set: Node<'_, '_>) -> Vec<String> {
     let mut names = Vec::new();
-    let mut at = 0;
-    while let Some(found) = block[at..].find("name=") {
-        let mut value = block[at + found + "name=".len()..].trim_start();
-        let quote = value.chars().next().unwrap_or(' ');
-        if quote != '"' && quote != '\'' {
-            at += found + "name=".len();
-            continue;
-        }
-        value = &value[1..];
-        if let Some(end) = value.find(quote) {
-            let name = value[..end].to_ascii_uppercase();
+    for comp in set
+        .descendants()
+        .filter(|node| has_local_name(*node, "comp"))
+    {
+        if let Some(name) = comp.attribute("name") {
+            let name = name.to_ascii_uppercase();
             if !name.is_empty() && !names.contains(&name) {
                 names.push(name);
             }
-            at = block.len() - value[end + 1..].len();
-        } else {
-            break;
         }
     }
     names
@@ -636,75 +584,80 @@ const COLLECTIONS_QUERY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
      <d:prop><d:resourcetype/><d:displayname/>\
      <c:supported-calendar-component-set/></d:prop></d:propfind>";
 
+fn property_href(body: &str, property: &str) -> Option<String> {
+    with_parsed_xml(body, |root| {
+        root.descendants()
+            .filter(|node| has_local_name(*node, property))
+            .find_map(first_href)
+    })
+    .flatten()
+}
+
 fn principal_of(body: &str) -> Option<String> {
-    extract_blocks(body, "current-user-principal")
-        .iter()
-        .flat_map(|block| extract_hrefs(block))
-        .next()
-        .map(|href| decode_entities(href.trim()))
-        .filter(|href| !href.is_empty())
+    property_href(body, "current-user-principal")
 }
 
 fn home_of(body: &str) -> Option<String> {
-    extract_blocks(body, "calendar-home-set")
-        .iter()
-        .flat_map(|block| extract_hrefs(block))
-        .next()
-        .map(|href| decode_entities(href.trim()))
-        .filter(|href| !href.is_empty())
+    property_href(body, "calendar-home-set")
 }
 
 /// Every calendar collection a Depth: 1 home listing names: responses
 /// whose `resourcetype` carries a `calendar` element, skipping the
 /// home collection itself. In document order.
 fn collections_in(home_url: &str, body: &str) -> Vec<CaldavCollection> {
-    let home = home_url.trim_end_matches('/');
-    let mut found = Vec::new();
-    for response in extract_blocks(body, "response") {
-        let Some(href) = extract_hrefs(&response)
-            .into_iter()
-            .next()
-            .map(|href| decode_entities(href.trim()))
-            .filter(|href| !href.is_empty())
-        else {
-            continue;
-        };
-        let url = resolve_href(home_url, &href);
-        if url.trim_end_matches('/') == home {
-            continue;
-        }
-        let rtype = extract_blocks(&response, "resourcetype")
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        if !has_element(&rtype, "calendar") {
-            continue;
-        }
-        let display_name = first_text(&response, "displayname")
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| {
-                url.trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&url)
-                    .to_string()
+    with_parsed_xml(body, |root| {
+        let home = home_url.trim_end_matches('/');
+        let mut found = Vec::new();
+        for response in root
+            .descendants()
+            .filter(|node| has_local_name(*node, "response"))
+        {
+            let Some(href) = first_href(response) else {
+                continue;
+            };
+            let url = resolve_href(home_url, &href);
+            if url.trim_end_matches('/') == home {
+                continue;
+            }
+            let is_calendar = first_descendant(response, "resourcetype")
+                .is_some_and(|rtype| has_element(rtype, "calendar"));
+            if !is_calendar {
+                continue;
+            }
+            let display_name = first_text(response, "displayname")
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    url.trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&url)
+                        .to_string()
+                });
+            let mut components: Vec<String> = Vec::new();
+            for set in response
+                .descendants()
+                .filter(|node| has_local_name(*node, "supported-calendar-component-set"))
+            {
+                for name in component_names(set) {
+                    if !components.contains(&name) {
+                        components.push(name);
+                    }
+                }
+            }
+            let components = if components.is_empty() {
+                vec!["VEVENT".to_string(), "VTODO".to_string()]
+            } else {
+                components
+            };
+            found.push(CaldavCollection {
+                url,
+                display_name,
+                components,
             });
-        let supported = extract_blocks(&response, "supported-calendar-component-set")
-            .iter()
-            .flat_map(|block| component_names(block))
-            .collect::<Vec<_>>();
-        let components = if supported.is_empty() {
-            vec!["VEVENT".to_string(), "VTODO".to_string()]
-        } else {
-            supported
-        };
-        found.push(CaldavCollection {
-            url,
-            display_name,
-            components,
-        });
-    }
-    found
+        }
+        found
+    })
+    .unwrap_or_default()
 }
 
 /// Discover an account's calendar/task collections from a server,
@@ -843,13 +796,18 @@ const ETAG_QUERY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
      <d:propfind xmlns:d=\"DAV:\"><d:prop><d:getetag/></d:prop></d:propfind>";
 
 fn supports_sync_collection(probe_body: &str) -> bool {
-    extract_blocks(probe_body, "supported-report-set")
-        .iter()
-        .any(|block| has_element(block, "sync-collection"))
+    with_parsed_xml(probe_body, |root| {
+        root.descendants()
+            .filter(|node| has_local_name(*node, "supported-report-set"))
+            .any(|set| has_element(set, "sync-collection"))
+    })
+    .unwrap_or(false)
 }
 
 fn collection_ctag(probe_body: &str) -> Option<String> {
-    first_text(probe_body, "getctag").filter(|ctag| !ctag.is_empty())
+    with_parsed_xml(probe_body, |root| first_text(root, "getctag"))
+        .flatten()
+        .filter(|ctag| !ctag.is_empty())
 }
 
 fn xml_escape(text: &str) -> String {
@@ -885,21 +843,19 @@ struct ListedResource {
 /// Every response in a listing or sync body: hrefs entity-decoded
 /// (an escaped `&amp;` would corrupt the URL and the stored
 /// identity) and resolved against the answering URL.
-fn listed_resources(base_url: &str, body: &str) -> Vec<ListedResource> {
+fn listed_resources_in(root: Node<'_, '_>, base_url: &str) -> Vec<ListedResource> {
     let mut out = Vec::new();
-    for response in extract_blocks(body, "response") {
-        let Some(href) = extract_hrefs(&response)
-            .into_iter()
-            .next()
-            .map(|href| decode_entities(href.trim()))
-            .filter(|href| !href.is_empty())
-        else {
+    for response in root
+        .descendants()
+        .filter(|node| has_local_name(*node, "response"))
+    {
+        let Some(href) = first_href(response) else {
             continue;
         };
         out.push(ListedResource {
             href: resolve_href(base_url, &href),
-            etag: first_text(&response, "getetag").filter(|etag| !etag.is_empty()),
-            gone: first_text(&response, "status").is_some_and(|s| s.contains("404")),
+            etag: first_text(response, "getetag").filter(|etag| !etag.is_empty()),
+            gone: first_text(response, "status").is_some_and(|s| s.contains("404")),
         });
     }
     out
@@ -911,6 +867,7 @@ fn is_ics_href(href: &str) -> bool {
     href.split('?').next().is_some_and(|p| p.ends_with(".ics"))
 }
 
+#[derive(Default)]
 struct ReportOk {
     changed: Vec<(String, Option<String>)>,
     removed: Vec<String>,
@@ -950,20 +907,24 @@ fn sync_report(
         // 403; gone-token 410s are seen in the wild too).
         403 | 410 if token.is_some() => Err(SyncError::TokenDead),
         207 => {
-            let mut changed = Vec::new();
-            let mut removed = Vec::new();
-            for resource in listed_resources(&reply.url, &reply.text) {
-                if resource.gone {
-                    removed.push(resource.href);
-                } else {
-                    changed.push((resource.href, resource.etag));
+            let ok = with_parsed_xml(&reply.text, |root| {
+                let mut changed = Vec::new();
+                let mut removed = Vec::new();
+                for resource in listed_resources_in(root, &reply.url) {
+                    if resource.gone {
+                        removed.push(resource.href);
+                    } else {
+                        changed.push((resource.href, resource.etag));
+                    }
                 }
-            }
-            Ok(ReportOk {
-                changed,
-                removed,
-                token: first_text(&reply.text, "sync-token").filter(|t| !t.is_empty()),
+                ReportOk {
+                    changed,
+                    removed,
+                    token: first_text(root, "sync-token").filter(|t| !t.is_empty()),
+                }
             })
+            .unwrap_or_default();
+            Ok(ok)
         }
         _ => Err(SyncError::Other),
     }
@@ -1164,11 +1125,13 @@ fn full_sync(
         }
     }
     let (list_url, listing) = propfind(agent, &final_url, "1", ETAG_QUERY, auth)?;
-    let listed: Vec<(String, Option<String>)> = listed_resources(&list_url, &listing)
-        .into_iter()
-        .filter(|r| is_ics_href(&r.href))
-        .map(|r| (r.href, r.etag))
-        .collect();
+    let listed: Vec<(String, Option<String>)> =
+        with_parsed_xml(&listing, |root| listed_resources_in(root, &list_url))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| is_ics_href(&r.href))
+            .map(|r| (r.href, r.etag))
+            .collect();
     if listed.is_empty() {
         return finish_empty_listing(agent, url, &list_url, known, auth, ctag);
     }
@@ -1495,7 +1458,7 @@ mod tests {
 
     #[test]
     fn hrefs_extract_across_prefix_styles() {
-        let xml = "<d:multistatus xmlns:d=\"DAV:\">\
+        let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:D=\"DAV:\">\
             <d:response><d:href>/cal/</d:href></d:response>\
             <d:response><D:href>/cal/a.ics</D:href></d:response>\
             <response><href>https://x.test/cal/b.ics</href></response></d:multistatus>";
@@ -1623,29 +1586,59 @@ mod tests {
     }
 
     #[test]
-    fn blocks_parse_across_prefix_styles_and_self_closing() {
-        let xml = "<d:multistatus xmlns:d=\"DAV:\">\
+    fn elements_parse_across_prefix_styles_and_self_closing() {
+        let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:D=\"DAV:\" \
+            xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
             <d:response><d:href>/a/</d:href></d:response>\
             <D:response><D:href>/b/</D:href></D:response>\
             <d:current-user-principal/>\
-            <c:supported-calendar-component-set xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+            <c:supported-calendar-component-set>\
             <c:comp name=\"VEVENT\"/><c:comp name='VTODO'/></c:supported-calendar-component-set>\
             </d:multistatus>";
-        let responses = extract_blocks(xml, "response");
-        assert_eq!(responses.len(), 2);
-        assert!(responses[0].contains("/a/"));
-        assert_eq!(extract_blocks(xml, "current-user-principal"), [""]);
-        let supported = extract_blocks(xml, "supported-calendar-component-set");
-        assert_eq!(supported.len(), 1);
-        assert_eq!(component_names(&supported[0]), ["VEVENT", "VTODO"]);
-        assert!(!has_element(&supported[0], "calendar"));
-        assert!(has_element(
-            "<d:resourcetype xmlns:d=\"DAV:\"><d:collection/><c:calendar xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/></d:resourcetype>",
-            "calendar"
-        ));
+        with_parsed_xml(xml, |root| {
+            let responses: Vec<_> = root
+                .descendants()
+                .filter(|node| has_local_name(*node, "response"))
+                .collect();
+            assert_eq!(responses.len(), 2);
+            assert_eq!(first_href(responses[0]).as_deref(), Some("/a/"));
+            assert_eq!(first_href(responses[1]).as_deref(), Some("/b/"));
+            let principal = first_descendant(root, "current-user-principal").unwrap();
+            assert_eq!(own_text(principal), "");
+            let supported = first_descendant(root, "supported-calendar-component-set").unwrap();
+            assert_eq!(component_names(supported), ["VEVENT", "VTODO"]);
+            assert!(!has_element(supported, "calendar"));
+        })
+        .unwrap();
+        with_parsed_xml(
+            "<d:resourcetype xmlns:d=\"DAV:\">\
+             <d:collection/><c:calendar xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/>\
+             </d:resourcetype>",
+            |root| {
+                let rtype = first_descendant(root, "resourcetype").unwrap();
+                assert!(has_element(rtype, "calendar"));
+            },
+        )
+        .unwrap();
         // The word in prose is not the element.
-        assert!(!has_element("a calendar of events", "calendar"));
-        assert_eq!(decode_entities("R&amp;D &lt;3"), "R&D <3");
+        with_parsed_xml(
+            "<d:resourcetype>a calendar of events</d:resourcetype>",
+            |root| {
+                let rtype = first_descendant(root, "resourcetype").unwrap();
+                assert!(!has_element(rtype, "calendar"));
+            },
+        )
+        .unwrap();
+        // Entities decode once: named, double-escaped, and numeric.
+        assert_eq!(
+            first_text(
+                Document::parse("<displayname>R&amp;D &lt;3 &amp;lt; &#47;&#x2F;</displayname>")
+                    .unwrap()
+                    .root(),
+                "displayname"
+            ),
+            Some("R&D <3 &lt; //".to_string())
+        );
     }
 
     #[test]
@@ -2525,5 +2518,195 @@ mod tests {
         ] {
             assert!(err.contains("HTTPS"), "explains HTTPS requirement: {err}");
         }
+    }
+
+    #[test]
+    fn hrefs_decode_entities_once_and_match_only_href_elements() {
+        let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:x=\"urn:example\">\
+            <d:response><d:href>/cal/a.ics?x=1&amp;y=2</d:href> trailing prose not an href</d:response>\
+            <d:response><d:href>/cal/literal?lt=&amp;lt;</d:href></d:response>\
+            <d:response><d:href>&#x2F;cal&#47;num.ics</d:href></d:response>\
+            <d:response><x:myhref>/fake/myhref</x:myhref><myhref>/fake/bare</myhref></d:response>\
+            <d:response><d:href/>  </d:response>\
+            <d:response><d:href>  /cal/padded.ics  </d:href></d:response>\
+            </d:multistatus>";
+        assert_eq!(
+            extract_hrefs(xml),
+            [
+                "/cal/a.ics?x=1&y=2",
+                "/cal/literal?lt=&lt;",
+                "/cal/num.ics",
+                "/cal/padded.ics",
+            ]
+        );
+        // Undeclared prefixes in a standalone fragment still resolve by local name.
+        assert_eq!(
+            extract_hrefs("<z:href>/cal/a?b=1&amp;c=2</z:href>"),
+            ["/cal/a?b=1&c=2"]
+        );
+    }
+
+    #[test]
+    fn comments_cdata_and_quoted_gt_do_not_corrupt_structure() {
+        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+            <d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" \
+            xmlns:cs=\"http://calendarserver.org/ns/\">\
+            <!-- <d:response><d:href>/fake/commented.ics</d:href></d:response> -->\
+            <d:response><d:href>/cal/real/</d:href>\
+              <d:propstat><d:prop><d:resourcetype>\
+                <!-- <c:calendar/> -->
+              </d:resourcetype></d:prop></d:propstat>\
+            </d:response>\
+            <d:response><!-- </d:response> --><!-- <d:href>fake</d:href> --><d:href>/cal/work/</d:href>\
+              <d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>\
+                <d:displayname note='1 > 0'><![CDATA[R&D <team> &amp;]]></d:displayname>\
+                <c:supported-calendar-component-set \
+                  data-note=\"name='NOPE' >\">\
+                  <!-- <c:comp name=\"FAKE\"/> -->\
+                  <c:comp name=\"vevent\" title=\"a > b\"/>\
+                  <c:comp name='vtodo'/>\
+                </c:supported-calendar-component-set>\
+              </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>\
+            </d:response>\
+            </d:multistatus>";
+        assert_eq!(
+            extract_hrefs(xml),
+            ["/cal/real/", "/cal/work/"],
+            "commented hrefs are ignored and a close tag in a comment does not split a response"
+        );
+        let home = collections_in("https://x.test/cal/", xml);
+        assert_eq!(
+            home,
+            [CaldavCollection {
+                url: "https://x.test/cal/work/".to_string(),
+                // CDATA keeps its literal text (no entity decoding inside CDATA).
+                display_name: "R&D <team> &amp;".to_string(),
+                components: vec!["VEVENT".to_string(), "VTODO".to_string()],
+            }],
+            "resourcetype with only a commented calendar is not a calendar, and comp names come from real attributes"
+        );
+
+        // CDATA in getctag and entity decoding (once) in sync-token/getetag.
+        let ctag_probe = fake::multistatus(
+            "<d:response><d:href>/cal/</d:href><d:propstat><d:prop>\
+             <cs:getctag><![CDATA[ctag & <7>]]></cs:getctag>\
+             <d:supported-report-set><!-- <d:sync-collection/> --></d:supported-report-set>\
+             </d:prop></d:propstat></d:response>",
+        );
+        assert_eq!(collection_ctag(&ctag_probe).as_deref(), Some("ctag & <7>"));
+        assert!(
+            !supports_sync_collection(&ctag_probe),
+            "sync-collection inside a comment is not advertised"
+        );
+        let real_sync = fake::multistatus(
+            "<d:supported-report-set><d:supported-report><d:report>\
+             <d:sync-collection/></d:report></d:supported-report></d:supported-report-set>",
+        );
+        assert!(supports_sync_collection(&real_sync));
+    }
+
+    #[test]
+    fn discovery_and_listing_use_decoded_urls_labels_and_tokens_end_to_end() {
+        use fake::{Answer, multistatus, spawn};
+        // Discovery (4): well-known 404, principal Depth 0, home-set Depth 0, home Depth 1.
+        // Incremental with stored token (2): sync REPORT, conditional-less first GET.
+        let (base, server) = spawn(6, |method, path, headers| {
+            if path == "/.well-known/caldav" {
+                return Answer::status_body("404 Not Found", "no well-known");
+            }
+            if method == "PROPFIND" && path == "/dav/" {
+                assert!(headers.to_ascii_lowercase().contains("depth: 0"));
+                return Answer::status_body(
+                    "207 Multi-Status",
+                    &multistatus(
+                        "<d:response><d:href>/dav/</d:href><d:propstat><d:prop>\
+                         <d:current-user-principal><d:href>/principals/alice/</d:href></d:current-user-principal>\
+                         </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                    ),
+                );
+            }
+            if method == "PROPFIND" && path == "/principals/alice/" {
+                assert!(headers.to_ascii_lowercase().contains("depth: 0"));
+                return Answer::status_body(
+                    "207 Multi-Status",
+                    &multistatus(
+                        "<d:response><d:href>/principals/alice/</d:href><d:propstat><d:prop>\
+                         <c:calendar-home-set xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+                         <d:href>/cal/alice/</d:href></c:calendar-home-set>\
+                         </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                    ),
+                );
+            }
+            if method == "PROPFIND" && path == "/cal/alice/" {
+                assert!(headers.to_ascii_lowercase().contains("depth: 1"));
+                // Depth: 1 listing with query string entity, CDATA label, and comments.
+                return Answer::status_body(
+                    "207 Multi-Status",
+                    &multistatus(
+                        "<d:response><d:href>/cal/alice/</d:href><d:propstat><d:prop>\
+                         <d:resourcetype><d:collection/></d:resourcetype></d:prop>\
+                         <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+                         <!-- <d:response><d:href>/cal/alice/fake/</d:href>\
+                         <d:resourcetype><calendar xmlns=\"urn:ietf:params:xml:ns:caldav\"/></d:resourcetype></d:response> -->\
+                         <d:response><!-- </d:response> --><d:href>/cal/alice/r&amp;d/</d:href>\
+                         <d:propstat><d:prop><d:resourcetype><d:collection/>\
+                         <calendar xmlns=\"urn:ietf:params:xml:ns:caldav\"/></d:resourcetype>\
+                         <d:displayname><![CDATA[R&D <Team>]]></d:displayname>\
+                         </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                    ),
+                );
+            }
+            if method == "REPORT" && path == "/cal/alice/r&d/" {
+                return Answer::status_body(
+                    "207 Multi-Status",
+                    &multistatus(
+                        "<d:response><d:href>/cal/alice/r&amp;d/ev.ics?x=1&amp;y=2</d:href>\
+                         <d:propstat><d:prop><d:getetag>\"e&amp;1\"</d:getetag></d:prop>\
+                         <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
+                         <d:sync-token><![CDATA[tok-&-1]]></d:sync-token>",
+                    ),
+                );
+            }
+            if method == "GET" && path == "/cal/alice/r&d/ev.ics?x=1&y=2" {
+                assert!(!headers.to_ascii_lowercase().contains("if-none-match"));
+                return Answer {
+                    status: "200 OK".to_string(),
+                    headers: vec![("ETag".to_string(), "\"e&1\"".to_string())],
+                    body: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_string(),
+                };
+            }
+            Answer::status_body("404 Not Found", "unexpected")
+        });
+        let collections = discover_collections(&format!("{base}/dav/"), None).unwrap();
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].url, format!("{base}/cal/alice/r&d/"));
+        assert_eq!(collections[0].display_name, "R&D <Team>");
+
+        let outcome = fetch_calendar_incremental(
+            &format!("{base}/cal/alice/r&d/"),
+            None,
+            &SyncState {
+                sync_token: Some("stale-tok".into()),
+                ctag: None,
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(outcome.fetched.len(), 1);
+        assert_eq!(
+            outcome.fetched[0].href,
+            format!("{base}/cal/alice/r&d/ev.ics?x=1&y=2"),
+            "href query string reaches GET with & decoded once, not &amp;"
+        );
+        assert_eq!(outcome.fetched[0].etag.as_deref(), Some("\"e&1\""));
+        assert_eq!(outcome.sync_token.as_deref(), Some("tok-&-1"));
+        let log = server.join().unwrap();
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("GET /cal/alice/r&d/ev.ics?x=1&y=2\n")),
+            "decoded href requested with no &amp; or &amp;amp;: {log:?}"
+        );
+        assert!(!log.iter().any(|l| l.starts_with("GET /fake")));
+        assert_sync_read_only(&log);
     }
 }

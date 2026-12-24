@@ -94,10 +94,12 @@ storage details and enforced boundaries, see
 The GUI Export tab picks the period with a previous/next stepper (labelled
 `2026-W41` / `2026-09`) plus a typed `YYYY-MM-DD` day, shows a preview of
 exactly what the file will hold (scoped rows, oldest first), and saves through
-the system save dialog — `timetrack-export-week-2026-W41.csv` and siblings by
-default, so one week never overwrites the last. Cancelling the dialog does
-nothing; without a portal it falls back to saving directly in your home
-directory.
+the system save dialog (the native save panel on Windows and macOS, the
+`ashpd` portal on Linux) — `timetrack-export-week-2026-W41.csv` and siblings
+by default, so one week never overwrites the last. Cancelling the dialog
+does nothing; it falls back to saving directly in your home directory only
+when the dialog itself is unavailable (no portal answering on Linux, or a
+native panel panic on Windows/macOS).
 
 ## Running
 
