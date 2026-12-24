@@ -161,12 +161,13 @@ impl TimetrackView {
         let (text, caret) = self.mouse_live_text(field)?;
         let displayed = textline::render_with_caret(text, caret);
         let bytes = textline::range_from_utf16(text, range_utf16);
-        let prefix = super::mouse::field_prefix(field);
-        let full = format!("{prefix}{displayed}");
-        let start = prefix.len() + textline::text_to_displayed_offset(text, caret, bytes.start);
-        let end = prefix.len() + textline::text_to_displayed_offset(text, caret, bytes.end);
-        let x0 = super::mouse::x_for_displayed_offset(window, &full, start)?;
-        let x1 = super::mouse::x_for_displayed_offset(window, &full, end)?;
+        // Fields paint `displayed` bare from `bounds.left()`; both
+        // `text_to_displayed_offset` and `x_for_displayed_offset` speak
+        // byte offsets into that bare drawn string.
+        let start = textline::text_to_displayed_offset(text, caret, bytes.start);
+        let end = textline::text_to_displayed_offset(text, caret, bytes.end);
+        let x0 = super::mouse::x_for_displayed_offset(window, &displayed, start)?;
+        let x1 = super::mouse::x_for_displayed_offset(window, &displayed, end)?;
         Some(Bounds::from_corners(
             point(bounds.left() + x0, bounds.top()),
             point(bounds.left() + x1, bounds.bottom()),
