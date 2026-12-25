@@ -2038,4 +2038,140 @@ END:VCALENDAR
         let _ = (cli.svc, gui.svc, cli.creds, gui.creds);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn oversized_peer_sync_snapshot_preserves_peer_row_and_state() {
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+        use timetrack_proto::socket::Request;
+
+        let dir = temp_root("oversized-peer-row");
+        let sync_dir = dir.join("shared");
+        let t0 = 1_700_000_000_000i64;
+        let a = spawn_test_node(&dir, "node-a", t0);
+        let b = spawn_test_node(&dir, "node-b", t0 + 1_000);
+
+        let en_a = a
+            .client
+            .call(Request::SyncEnable {
+                folder: sync_dir.to_string_lossy().into_owned(),
+                pairing_code: None,
+            })
+            .unwrap()
+            .sync_enable()
+            .unwrap();
+        let en_b = b
+            .client
+            .call(Request::SyncEnable {
+                folder: sync_dir.to_string_lossy().into_owned(),
+                pairing_code: en_a.pairing_code.clone(),
+            })
+            .unwrap()
+            .sync_enable()
+            .unwrap();
+        let b_id = en_b.status.device_id.clone();
+        assert_ne!(en_a.status.device_id, b_id);
+
+        // B adds an entry and publishes; A pulls so B's entry and peer row are on A.
+        let b_proj = b
+            .client
+            .call(Request::Snapshot)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .projects[0]
+            .id
+            .clone();
+        b.clock.fetch_add(2_000, Ordering::Relaxed);
+        let entry_b = b
+            .client
+            .call(Request::Add {
+                project_id: b_proj,
+                description: "From peer B".into(),
+                started_at: t0 - 3_600_000,
+                ended_at: t0 - 3_000_000,
+            })
+            .unwrap()
+            .entry()
+            .unwrap();
+        b.client.call(Request::SyncNow).unwrap().sync_now().unwrap();
+
+        a.clock.fetch_add(10_000, Ordering::Relaxed);
+        let before = a.client.call(Request::SyncNow).unwrap().sync_now().unwrap();
+        assert_eq!(before.status.peers.len(), 1);
+        assert_eq!(before.status.peers[0].device_id, b_id);
+        assert!(
+            a.client
+                .call(Request::Snapshot)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.id == entry_b.id)
+        );
+
+        // Replace B's sync snapshot with an oversized sparse file (> 64 MiB).
+        let b_file = sync_dir.join(envelope_filename(&b_id).unwrap());
+        let mut f = std::fs::File::create(&b_file).unwrap();
+        f.write_all(b"TTS1\x00\x02").unwrap();
+        f.set_len(super::folder::MAX_ENVELOPE_BYTES + 1).unwrap();
+        drop(f);
+
+        a.clock.fetch_add(10_000, Ordering::Relaxed);
+        let after = a.client.call(Request::SyncNow).unwrap().sync_now().unwrap();
+        assert_eq!(after.warnings.len(), 1, "warnings: {:?}", after.warnings);
+        assert!(after.warnings[0].contains(&b_id));
+        assert!(after.warnings[0].contains("size") && after.warnings[0].contains("exceeds"));
+        assert_eq!(after.peers_read, 0);
+
+        // B's peer row survives in sync_peers with its prior fields intact.
+        assert_eq!(after.status.peers.len(), 1);
+        assert_eq!(after.status.peers[0].device_id, b_id);
+        assert_eq!(
+            after.status.peers[0].last_published_at,
+            before.status.peers[0].last_published_at
+        );
+        assert_eq!(after.status.merged_through, before.status.merged_through);
+        assert!(
+            after
+                .status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("size limit")),
+            "status last_error should surface warning: {:?}",
+            after.status.last_error
+        );
+        let status_again = a
+            .client
+            .call(Request::SyncStatus)
+            .unwrap()
+            .sync_status()
+            .unwrap();
+        assert_eq!(status_again.peers.len(), 1);
+        assert_eq!(status_again.peers[0].device_id, b_id);
+        assert!(
+            a.client
+                .call(Request::Snapshot)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.id == entry_b.id),
+            "entries previously merged from B must not be dropped"
+        );
+
+        // Control: when B's file is genuinely absent and reads are clean,
+        // merge_snapshots does remove the missing peer's row — proving the
+        // size-cap warning is what protected it above.
+        std::fs::remove_file(&b_file).unwrap();
+        a.clock.fetch_add(10_000, Ordering::Relaxed);
+        let clean = a.client.call(Request::SyncNow).unwrap().sync_now().unwrap();
+        assert!(clean.warnings.is_empty(), "warnings: {:?}", clean.warnings);
+        assert!(clean.status.peers.is_empty());
+
+        let _ = (a.svc, b.svc, a.creds, b.creds);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
