@@ -475,7 +475,7 @@ jobs:
         run: |
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' tag -a '${{ needs.version.outputs.tag }}' -m "TimeTrack ${{ needs.version.outputs.tag }}"
           git push origin tag '${{ needs.version.outputs.tag }}'
-      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         if: ${{ !inputs.dry_run }}
         with:
           tag_name: ${{ needs.version.outputs.tag }}
